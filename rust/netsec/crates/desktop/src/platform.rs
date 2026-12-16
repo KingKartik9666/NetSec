@@ -1,4 +1,5 @@
-//! Small Windows integrations: single instance, battery and animation settings, approved external links.
+//! Small Windows integrations: single instance, battery and animation settings, approved external links, and the
+//! window backdrop (rounded frame, Acrylic for the Modern look, and what Modern needs to be available).
 
 /// Only these pages may open in the default browser.
 pub const EXTERNAL:[&str;2]=["https://github.com/","https://npcap.com/"];
@@ -86,25 +87,103 @@ fn open(url:&str)->Result<(),String>{
 #[cfg(not(windows))]
 fn open(_url:&str)->Result<(),String>{Err("Opening links is supported on Windows only.".into())}
 
-/// The frameless window keeps Windows 11 rounded corners and the system drop shadow, and its border follows the
-/// theme. Best effort: older Windows versions ignore the attributes.
 #[cfg(windows)]
-pub fn style_window(handle:&impl raw_window_handle::HasWindowHandle,dark:bool){
-    use raw_window_handle::RawWindowHandle;
-    use windows_sys::Win32::{Graphics::Dwm::{DwmExtendFrameIntoClientArea,DwmSetWindowAttribute,DWMWA_USE_IMMERSIVE_DARK_MODE,DWMWA_WINDOW_CORNER_PREFERENCE,DWMWCP_ROUND},UI::Controls::MARGINS};
-    let Ok(handle)=handle.window_handle() else{return};
-    let RawWindowHandle::Win32(win32)=handle.as_raw() else{return};
-    let hwnd=win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-    let corner=DWMWCP_ROUND;let dark=i32::from(dark);let margins=MARGINS{cxLeftWidth:0,cxRightWidth:0,cyTopHeight:1,cyBottomHeight:0};
+fn hwnd_of(handle:&impl raw_window_handle::HasWindowHandle)->Option<windows_sys::Win32::Foundation::HWND>{
+    let raw_window_handle::RawWindowHandle::Win32(win32)=handle.window_handle().ok()?.as_raw() else{return None};
+    Some(win32.hwnd.get() as windows_sys::Win32::Foundation::HWND)
+}
+
+/// The frameless window keeps Windows 11 rounded corners and the system drop shadow, and its border follows the
+/// theme. `see_through` (the Modern look) puts the Acrylic system backdrop behind the whole window. The frame is
+/// extended with large positive margins: margins of -1 would make Windows draw its own caption buttons over ours.
+/// Best effort: older Windows versions ignore the attributes.
+#[cfg(windows)]
+pub fn style_window(handle:&impl raw_window_handle::HasWindowHandle,dark:bool,see_through:bool){
+    use windows_sys::Win32::{Graphics::Dwm::{DwmExtendFrameIntoClientArea,DwmSetWindowAttribute,DWMWA_SYSTEMBACKDROP_TYPE,DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE,DWMWCP_ROUND,DWMSBT_NONE,DWMSBT_TRANSIENTWINDOW},UI::Controls::MARGINS};
+    let Some(hwnd)=hwnd_of(handle) else{return};
+    let corner=DWMWCP_ROUND;let dark=i32::from(dark);
+    let (margins,backdrop)=if see_through{(MARGINS{cxLeftWidth:0,cxRightWidth:0,cyTopHeight:0,cyBottomHeight:10_000},DWMSBT_TRANSIENTWINDOW)}
+        else{(MARGINS{cxLeftWidth:0,cxRightWidth:0,cyTopHeight:1,cyBottomHeight:0},DWMSBT_NONE)};
     // SAFETY: hwnd is this process's live top-level window; each attribute pointer and size describe a local i32/MARGINS.
     unsafe{
         DwmSetWindowAttribute(hwnd,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&corner as *const i32).cast(),4);
         DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE as u32,(&dark as *const i32).cast(),4);
         DwmExtendFrameIntoClientArea(hwnd,&margins);
+        DwmSetWindowAttribute(hwnd,DWMWA_SYSTEMBACKDROP_TYPE as u32,(&backdrop as *const i32).cast(),4);
     }
 }
 #[cfg(not(windows))]
-pub fn style_window(_handle:&impl raw_window_handle::HasWindowHandle,_dark:bool){}
+pub fn style_window(_handle:&impl raw_window_handle::HasWindowHandle,_dark:bool,_see_through:bool){}
+
+/// Makes the window's own GDI surface transparent, once, before the first see-through frame. winit keeps that surface
+/// under the DirectComposition swap chain and it starts opaque white; with the blur-behind winit enables for a
+/// transparent window, GDI black is alpha 0. The class brush keeps it black when a resize reallocates it.
+#[cfg(windows)]
+pub fn clear_window_surface(handle:&impl raw_window_handle::HasWindowHandle){
+    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::{FillRect,GetDC,GetStockObject,InvalidateRect,ReleaseDC,BLACK_BRUSH,HBRUSH},
+        UI::WindowsAndMessaging::{GetClientRect,SetClassLongPtrW,GCLP_HBRBACKGROUND}};
+    let Some(hwnd)=hwnd_of(handle) else{return};
+    // SAFETY: hwnd is this process's live top-level window; the stock brush needs no release; the DC is released.
+    unsafe{
+        let brush=GetStockObject(BLACK_BRUSH) as HBRUSH;
+        SetClassLongPtrW(hwnd,GCLP_HBRBACKGROUND,brush as isize);
+        let mut rect:RECT=std::mem::zeroed();GetClientRect(hwnd,&mut rect);
+        let dc=GetDC(hwnd);if !dc.is_null(){FillRect(dc,&rect,brush);ReleaseDC(hwnd,dc);}
+        InvalidateRect(hwnd,std::ptr::null(),1);
+    }
+}
+#[cfg(not(windows))]
+pub fn clear_window_surface(_handle:&impl raw_window_handle::HasWindowHandle){}
+
+/// Why the Modern look cannot be shown here, as a sentence for Settings, or `None` when it can. `composited`: the
+/// renderer runs on DirectX 12 with a transparent swap chain.
+pub fn modern_blocker(build:u32,transparency:bool,high_contrast:bool,composited:bool)->Option<&'static str>{
+    if build<22621{Some("Needs Windows 11, version 22H2 or later.")}
+    else if high_contrast{Some("Unavailable while a contrast theme is on.")}
+    else if !transparency{Some("Turn on Transparency effects in Windows Settings › Personalization › Colors.")}
+    else if !composited{Some("Needs DirectX 12 graphics.")}
+    else{None}
+}
+
+/// The Windows build number (`CurrentBuildNumber`), 0 when unknown.
+#[cfg(windows)]
+pub fn windows_build()->u32{
+    use windows_sys::Win32::System::Registry::{RegGetValueW,HKEY_LOCAL_MACHINE,RRF_RT_REG_SZ};
+    let (key,value)=(wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),wide("CurrentBuildNumber"));
+    let mut buffer=[0u16;32];let mut bytes=(buffer.len()*2) as u32;
+    // SAFETY: both names are NUL-terminated; the buffer and its byte size describe a local array.
+    let status=unsafe{RegGetValueW(HKEY_LOCAL_MACHINE,key.as_ptr(),value.as_ptr(),RRF_RT_REG_SZ,std::ptr::null_mut(),buffer.as_mut_ptr().cast(),&mut bytes)};
+    if status!=0{return 0;}
+    String::from_utf16_lossy(&buffer[..(bytes as usize/2).min(buffer.len())]).trim_end_matches('\0').trim().parse().unwrap_or(0)
+}
+#[cfg(not(windows))]
+pub fn windows_build()->u32{0}
+
+/// Windows' "Transparency effects" setting (Settings › Personalization › Colors); on when unset.
+#[cfg(windows)]
+pub fn transparency_effects()->bool{
+    use windows_sys::Win32::System::Registry::{RegGetValueW,HKEY_CURRENT_USER,RRF_RT_REG_DWORD};
+    let (key,value)=(wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),wide("EnableTransparency"));
+    let mut data:u32=1;let mut bytes=4u32;
+    // SAFETY: both names are NUL-terminated; the output is one local DWORD with its byte size.
+    let status=unsafe{RegGetValueW(HKEY_CURRENT_USER,key.as_ptr(),value.as_ptr(),RRF_RT_REG_DWORD,std::ptr::null_mut(),(&mut data as *mut u32).cast(),&mut bytes)};
+    status!=0||data!=0
+}
+#[cfg(not(windows))]
+pub fn transparency_effects()->bool{false}
+
+/// A Windows contrast theme (high contrast) is on.
+#[cfg(windows)]
+pub fn high_contrast()->bool{
+    use windows_sys::Win32::UI::{Accessibility::{HCF_HIGHCONTRASTON,HIGHCONTRASTW},WindowsAndMessaging::{SystemParametersInfoW,SPI_GETHIGHCONTRAST}};
+    // SAFETY: the structure is plain data; cbSize is set before SPI_GETHIGHCONTRAST writes it.
+    let mut info:HIGHCONTRASTW=unsafe{std::mem::zeroed()};info.cbSize=std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    let ok=unsafe{SystemParametersInfoW(SPI_GETHIGHCONTRAST,info.cbSize,(&mut info as *mut HIGHCONTRASTW).cast(),0)};
+    ok!=0&&info.dwFlags&HCF_HIGHCONTRASTON!=0
+}
+#[cfg(not(windows))]
+pub fn high_contrast()->bool{false}
 
 /// Free bytes available to this user on the volume holding `path`.
 #[cfg(windows)]
@@ -130,4 +209,18 @@ pub fn free_space(_path:&std::path::Path)->Option<u64>{None}
         }
     }
     #[test]fn free_space_reports_a_number(){assert!(free_space(&std::env::temp_dir()).unwrap_or(1)>0);}
+    /// Modern needs Windows 11 22H2+, Transparency effects, no contrast theme and the composited DirectX 12 renderer;
+    /// each missing condition names itself (the operating system first, since nothing else then helps).
+    #[test]fn modern_look_names_what_blocks_it(){
+        assert_eq!(modern_blocker(26300,true,false,true),None);
+        assert_eq!(modern_blocker(22621,true,false,true),None);
+        assert!(modern_blocker(22000,true,false,true).unwrap().contains("Windows 11"));
+        assert!(modern_blocker(19045,false,true,false).unwrap().contains("Windows 11"));
+        assert!(modern_blocker(0,true,false,true).is_some(),"an unreadable build number must not enable Modern");
+        assert!(modern_blocker(26300,true,true,true).unwrap().contains("contrast"));
+        assert!(modern_blocker(26300,false,false,true).unwrap().contains("Transparency effects"));
+        assert!(modern_blocker(26300,true,false,false).unwrap().contains("DirectX 12"));
+    }
+    /// The live system reads give plausible values on the build PC (Windows 11).
+    #[cfg(windows)]#[test]fn system_reads_are_plausible(){assert!(windows_build()>=10240,"build {}",windows_build());let _=(transparency_effects(),high_contrast());}
 }

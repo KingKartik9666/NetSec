@@ -69,8 +69,6 @@ pub fn kf(t:f32,keys:&[(f32,f32)],ease:fn(f32)->f32)->f32{
     keys.last().map_or(0.0,|k|k.1)
 }
 
-/// A retargetable tween stored under `id`: moves toward `target` with rate 5.5/`seconds` (matches the CSS curves within
-/// about 2 %); zero seconds snaps. Requests a repaint while moving.
 /// What a progress ring shows while its real value steps up: it eases toward `target` (rate 5/s, never slower than
 /// 0.3/s, so it always arrives), never overshoots and never goes back. Frame-rate independent.
 pub fn ease_toward(shown:f32,target:f32,dt:f32)->f32{
@@ -79,6 +77,30 @@ pub fn ease_toward(shown:f32,target:f32,dt:f32)->f32{
     (shown+step).min(target)
 }
 
+/// Smoothstep: eases a linear 0..1 progress in and out (flat at both ends), clamped.
+pub fn smoothstep(x:f32)->f32{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)}
+
+/// Takes a uniform background tint back out of a captured frame, so the frame can be painted over a page that paints
+/// the same tint itself. Pixels are premultiplied, and the window composites in gamma space, so a captured pixel is
+/// `content + (1 - content alpha) × tint`; that inverts exactly where the background is the tint. Pixels no more
+/// opaque than the tint were bare background and become transparent.
+pub fn remove_tint(image:&mut egui::ColorImage,tint:Color32){
+    let ta=tint.a() as f32/255.0;
+    if ta>=1.0{return;}
+    let tint=[tint.r() as f32,tint.g() as f32,tint.b() as f32];
+    for px in image.pixels_mut(){
+        let a=px.a() as f32/255.0;
+        // The content's own alpha, from a = c + (1 - c) × ta.
+        let c=((a-ta)/(1.0-ta)).clamp(0.0,1.0);
+        if c<=0.002{*px=Color32::TRANSPARENT;continue;}
+        let under=1.0-c;
+        let channel=|v:u8,t:f32|((v as f32-under*t).round().clamp(0.0,c*255.0)) as u8;
+        *px=Color32::from_rgba_premultiplied(channel(px.r(),tint[0]),channel(px.g(),tint[1]),channel(px.b(),tint[2]),(c*255.0).round() as u8);
+    }
+}
+
+/// A retargetable tween stored under `id`: moves toward `target` with rate 5.5/`seconds` (matches the CSS curves within
+/// about 2 %); zero seconds snaps. Requests a repaint while moving.
 pub fn approach(ctx:&egui::Context,id:Id,target:f32,seconds:f32)->f32{
     let dt=ctx.input(|i|i.stable_dt).min(0.05);
     let mut v=ctx.data(|d|d.get_temp::<f32>(id)).unwrap_or(target);
@@ -498,6 +520,26 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
 
 #[cfg(test)]mod tests{
     use super::*;
+    /// A frame captured over the tint gives back the content painted on it: opaque content unchanged, translucent
+    /// content with its own colour and alpha, bare tint transparent.
+    #[test]fn remove_tint_recovers_what_was_painted_over_it(){
+        let tint=Color32::from_rgba_unmultiplied(10,12,17,179);
+        let glass=Color32::from_rgba_unmultiplied(28,32,44,107);
+        let captured=[Color32::from_rgb(200,40,90),tint,tint.blend(glass)];
+        let mut image=egui::ColorImage::new([3,1],captured.to_vec());
+        remove_tint(&mut image,tint);
+        assert_eq!(image.pixels()[0],Color32::from_rgb(200,40,90),"opaque content stays");
+        assert_eq!(image.pixels()[1],Color32::TRANSPARENT,"bare tint goes");
+        let back=image.pixels()[2];
+        assert!((back.a() as i32-glass.a() as i32).abs()<=2,"alpha {} vs {}",back.a(),glass.a());
+        for (x,y) in [(back.r(),glass.r()),(back.g(),glass.g()),(back.b(),glass.b())]{assert!((x as i32-y as i32).abs()<=2,"{back:?} vs {glass:?}");}
+        // Painting the recovered pixel over the tint again gives the capture back.
+        assert!(tint.blend(back).to_array().iter().zip(captured[2].to_array()).all(|(a,b)|(*a as i32-b as i32).abs()<=2));
+    }
+    #[test]fn smoothstep_is_flat_at_both_ends(){
+        assert_eq!((smoothstep(-1.0),smoothstep(0.0),smoothstep(1.0),smoothstep(2.0)),(0.0,0.0,1.0,1.0));
+        assert!((smoothstep(0.5)-0.5).abs()<1e-6&&smoothstep(0.05)<0.05&&smoothstep(0.95)>0.95);
+    }
     #[test]fn bezier_endpoints_and_monotonic(){
         assert!(ease_soft(0.0).abs()<1e-4&&(ease_soft(1.0)-1.0).abs()<1e-4);
         let mut last=0.0;for i in 1..=20{let v=ease_out(i as f32/20.0);assert!(v>=last-1e-4);last=v;}

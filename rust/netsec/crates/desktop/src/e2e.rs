@@ -22,7 +22,7 @@ pub fn harness()->Harness<'static,NetSecApp>{
     // `NetSecApp::new` applied. The app then shows one theme while it holds the other as its preference, and the theme
     // button (which asks for the theme it does not show) asks for the preference it already has: a no-op. Give the app
     // its own theme back, as a real start has it.
-    crate::theme::apply(&h.ctx,crate::prefs::load(&data));
+    crate::theme::apply(&h.ctx,crate::prefs::load(&data),false);
     h.step();
     h
 }

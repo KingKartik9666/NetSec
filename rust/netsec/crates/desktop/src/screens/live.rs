@@ -397,7 +397,7 @@ fn demo_npcap(state:&mut State){
         let ctx=egui::Context::default();
         theme::install_fonts(&ctx);
         ctx.enable_accesskit();
-        let t=Theme::of(&ctx,false,false);
+        let t=Theme::of(&ctx,false,false,0.0);
         let mut state=State{adapters:vec![Adapter{id:"a".into(),label:"Ethernet".into()}],adapter:"a".into(),..State::default()};
         let status=json!({});
         let mut tree=None;
@@ -423,7 +423,7 @@ fn demo_npcap(state:&mut State){
         let ctx=egui::Context::default();
         theme::install_fonts(&ctx);
         ctx.enable_accesskit();
-        let t=Theme::of(&ctx,false,false);
+        let t=Theme::of(&ctx,false,false,0.0);
         let value=json!({"model_id":"live77_xgboost","observation_id":"w-0001"});
         let mut tree=None;
         for _ in 0..2{

@@ -36,6 +36,16 @@ const ARRIVE_IN:f64=1.2;
 const FADE_IN:f64=0.2;
 const FADE_OUT:f64=0.16;
 const WAVE_FADE:f64=0.25;
+/// In the Modern look a theme change crossfades over this long: the circular wave would show the new page through
+/// the old frame, which is itself see-through.
+const MODERN_THEME_FADE:f64=0.4;
+/// A change of look eases the page between opaque and the Modern tint over this long.
+const LOOK_EASE:f32=0.35;
+
+/// Why Modern cannot be shown right now (see `platform::modern_blocker`).
+fn look_blocker(build:u32,composited:bool)->Option<&'static str>{
+    platform::modern_blocker(build,platform::transparency_effects(),platform::high_contrast(),composited)
+}
 
 type ShotSlot=Arc<std::sync::Mutex<Option<Arc<egui::ColorImage>>>>;
 fn shot_slot(ctx:&egui::Context)->ShotSlot{
@@ -71,6 +81,11 @@ pub struct NetSecApp{
     /// The boot ring's shown progress (eased toward the real value), when the boot column began to leave, whether the
     /// workspace has taken over, and whether its entrance is the first (gentler) one.
     ring:f32,outro:Option<f64>,arrived:bool,first_entry:bool,
+    /// The saved look, whether the renderer can show a see-through window (DirectX 12 composition), why Modern is
+    /// unavailable (rechecked every 2 s while focused), the Windows build, the see-through amount shown (0 Legacy, 1
+    /// Modern; eases on a change), whether the Acrylic backdrop is on, and which palette egui's styles carry.
+    look:prefs::Look,composited:bool,build:u32,blocker:Option<&'static str>,blocker_checked:f64,clear:f32,clear_last:Option<f64>,
+    backdrop_on:bool,styled_modern:bool,
     #[cfg(debug_assertions)]shots:Option<crate::devshots::DevShots>,
     /// Debug builds: the frame-time log (`NETSEC_DEV_FRAMETIMES`) and the scripted performance run (`NETSEC_DEV_PERF`).
     #[cfg(debug_assertions)]frames:Option<crate::devshots::FrameLog>,
@@ -84,8 +99,12 @@ impl NetSecApp{
         // Chromium's wheel distance: 100 points per notch at Windows' default 3 lines (egui's native default is 40).
         let lines=platform::wheel_lines();
         ctx.options_mut(|o|o.input_options.line_scroll_speed=100.0*lines as f32/3.0);
-        let data=crate::paths::data_dir();let preference=prefs::load(&data);
-        theme::apply(&ctx,preference);
+        let data=crate::paths::data_dir();let preference=prefs::load(&data);let look=prefs::load_look(&data);
+        let composited=cc.wgpu_render_state.as_ref().is_some_and(|s|s.adapter.get_info().backend==eframe::wgpu::Backend::Dx12);
+        let build=platform::windows_build();
+        let blocker=look_blocker(build,composited);
+        let modern=look==prefs::Look::Modern&&blocker.is_none();
+        theme::apply(&ctx,preference,modern);
         let rt=Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("netsec-runtime").build().expect("Create the analysis executor"));
         let root=crate::paths::runtime_root();
         let pack=root.as_ref().ok().map(|root|{let repaint=ctx.clone();LanguagePack::new(crate::pack::Config::new(root.clone(),data.clone()),move||repaint.request_repaint())});
@@ -97,10 +116,12 @@ impl NetSecApp{
             nav:Default::default(),scroll_y:0.0,wheel:Default::default(),wheel_to:None,header_bottom:chrome::TITLE_BAR+chrome::HEADER,backdrop:Default::default(),
             pending_page:None,outgoing:None,entered:f64::NEG_INFINITY,dir:1.0,to_top:false,pending_theme:None,wave:None,restyle:false,
             ring:0.0,outro:None,arrived:false,first_entry:false,
+            look,composited,build,blocker,blocker_checked:0.0,clear:if modern{1.0}else{0.0},clear_last:None,backdrop_on:modern,styled_modern:modern,
             #[cfg(debug_assertions)]shots:crate::devshots::DevShots::from_env(),
             #[cfg(debug_assertions)]frames:crate::devshots::FrameLog::from_env(),
             #[cfg(debug_assertions)]perf:crate::devshots::Perf::from_env()};
-        platform::style_window(cc,theme::resolves_dark(&ctx,preference));
+        if composited{platform::clear_window_surface(cc);}
+        platform::style_window(cc,theme::resolves_dark(&ctx,preference),modern);
         app.start_boot(&ctx);
         app
     }
@@ -117,7 +138,7 @@ impl NetSecApp{
     }
 
     fn apply_theme(&mut self,ctx:&egui::Context,preference:prefs::Theme){
-        self.preference=preference;theme::apply(ctx,preference);let _=prefs::save(&self.data,preference);self.restyle=true;
+        self.preference=preference;theme::apply(ctx,preference,self.styled_modern);let _=prefs::save(&self.data,preference);self.restyle=true;
     }
 
     /// Starts the wave once the captured frame arrives (or switches plainly if it never does).
@@ -136,14 +157,14 @@ impl NetSecApp{
     }
 
     /// The theme wave: inside the growing circle the new theme is live; outside, the frozen old frame; an iridescent
-    /// ring rides the edge. Reduced motion: a 250 ms crossfade.
+    /// ring rides the edge. Reduced motion: a 250 ms crossfade; the Modern look: a 400 ms one.
     fn paint_wave(&mut self,ctx:&egui::Context,t:&Theme){
         let Some(wave)=&self.wave else{return};
         let now=ctx.input(|i|i.time);
         let screen=ctx.content_rect();
         let painter=ctx.layer_painter(LayerId::new(Order::Foreground,egui::Id::unique("netsec-theme-wave")));
-        if !t.motion{
-            let p=((now-wave.started)/WAVE_FADE) as f32;
+        if !t.motion||t.see_through(){
+            let p=((now-wave.started)/if t.motion{MODERN_THEME_FADE}else{WAVE_FADE}) as f32;
             if p>=1.0{self.wave=None;return;}
             let mut mesh=egui::Mesh::with_texture(wave.texture.id());
             mesh.add_rect_with_uv(screen,egui::Rect::from_min_max(Pos2::ZERO,Pos2::new(1.0,1.0)),Color32::WHITE.gamma_multiply(1.0-p));
@@ -185,7 +206,9 @@ impl NetSecApp{
         let go=pending.go;self.pending_page=None;
         if let Some(image)=image{
             let screen=ctx.content_rect();
-            let fade=!self.theme(ctx).motion;
+            let t=self.theme(ctx);let fade=!t.motion;
+            // See-through: the frame already holds the page tint, which the new page paints again under it.
+            let image=if t.see_through(){let mut owned=Arc::unwrap_or_clone(image);motion::remove_tint(&mut owned,t.page());Arc::new(owned)}else{image};
             let region=egui::Rect::from_min_max(Pos2::new(screen.left(),self.header_bottom),screen.max);
             // Reduced motion only fades, so it needs no blur levels.
             let pyramid=motion::blur_pyramid(&image,region,ctx.pixels_per_point(),if fade{0}else{BLUR_HALVINGS});
@@ -234,9 +257,9 @@ impl NetSecApp{
         if go.page!=self.page{
             if let Some(bridge)=self.bridge.clone(){
                 let t=self.theme(ctx);let focused=ctx.input(|i|i.viewport().focused.unwrap_or(true));
-                let mut preference=self.preference;
+                let (mut preference,mut look)=(self.preference,self.look);
                 let mut cx=Cx{bridge:&bridge,theme:&t,go:&mut None,catalog:&self.catalog,samples:&self.samples,refresh_catalog:&mut false,
-                    power_saver:self.power_saver,focused,data_dir:&self.data,theme_preference:&mut preference,pack:self.pack.as_ref()};
+                    power_saver:self.power_saver,focused,data_dir:&self.data,theme_preference:&mut preference,look:&mut look,look_blocker:self.blocker,pack:self.pack.as_ref()};
                 match self.page{
                     Page::Home=>screens::home::leave(&mut self.home,&mut cx),Page::Analysis=>screens::analysis::leave(&mut self.analysis,&mut cx),
                     Page::Live=>screens::live::leave(&mut self.live,&mut cx),Page::Settings=>screens::settings::leave(&mut self.settings,&mut cx),
@@ -272,7 +295,25 @@ impl NetSecApp{
         self.boot=Some(Boot::start(self.root.clone(),self.pack.clone(),self.usage.first(),self.skip_pack,move||repaint.request_repaint()));
     }
 
-    fn theme(&self,ctx:&egui::Context)->Theme{Theme::of(ctx,self.motion,self.power_saver)}
+    fn theme(&self,ctx:&egui::Context)->Theme{Theme::of(ctx,self.motion,self.power_saver,motion::smoothstep(self.clear))}
+
+    /// Keeps the look current: rechecks what Windows allows, eases the see-through amount toward the chosen look,
+    /// swaps egui's palette at the halfway point and turns the Acrylic backdrop on (at once) or off (once opaque).
+    fn update_look(&mut self,ctx:&egui::Context){
+        let now=ctx.input(|i|i.time);
+        let focused=ctx.input(|i|i.viewport().focused.unwrap_or(true));
+        if focused&&now-self.blocker_checked>2.0{self.blocker=look_blocker(self.build,self.composited);self.blocker_checked=now;}
+        let target=if self.look==prefs::Look::Modern&&self.blocker.is_none(){1.0}else{0.0};
+        let dt=self.clear_last.map_or(0.0,|last|(now-last).clamp(0.0,0.05)) as f32;self.clear_last=Some(now);
+        if self.clear!=target{
+            self.clear=if self.motion{if target>self.clear{(self.clear+dt/LOOK_EASE).min(target)}else{(self.clear-dt/LOOK_EASE).max(target)}}else{target};
+            ctx.request_repaint();
+        }
+        let modern=self.clear>=0.5;
+        if modern!=self.styled_modern{self.styled_modern=modern;theme::apply(ctx,self.preference,modern);}
+        let backdrop=target>0.0||self.clear>0.0;
+        if backdrop!=self.backdrop_on{self.backdrop_on=backdrop;self.restyle=true;}
+    }
 
     fn refresh_catalog(&mut self,ctx:&egui::Context){
         if let Some(bridge)=&self.bridge{
@@ -316,6 +357,8 @@ impl NetSecApp{
 }
 
 impl eframe::App for NetSecApp{
+    /// Transparent: the backdrop paints every pixel (opaque in Legacy, the tint in Modern).
+    fn clear_color(&self,_visuals:&egui::Visuals)->[f32;4]{[0.0;4]}
     /// While the theme wave runs, clicks below the title bar are swallowed, as the web view transition's overlay does
     /// (spec §4.8): a click would otherwise start a page change or a second wave whose capture freezes this wave's ring
     /// into it. The window controls and the keyboard stay live.
@@ -348,7 +391,8 @@ impl eframe::App for NetSecApp{
         self.handle_close(&ctx);
         self.advance_theme(&ctx);
         self.advance_page(&ctx);
-        if std::mem::take(&mut self.restyle){platform::style_window(frame,ctx.theme()==egui::Theme::Dark);}
+        self.update_look(&ctx);
+        if std::mem::take(&mut self.restyle){platform::style_window(frame,ctx.theme()==egui::Theme::Dark,self.backdrop_on);}
         if self.power_checked.elapsed()>Duration::from_secs(20){self.power_saver=platform::on_battery();self.motion=platform::animations_enabled();self.power_checked=Instant::now();}
         if self.bridge.is_none(){
             if let Some(app)=self.boot.as_ref().and_then(Boot::take_ready){
@@ -437,7 +481,7 @@ impl NetSecApp{
                 if self.page!=page{self.page=page;motion::new_visit(ctx);}
                 self.exit=Exit::None;self.entered=f64::NEG_INFINITY;
                 let want=if dark{prefs::Theme::Dark}else{prefs::Theme::Light};
-                if self.preference!=want{self.preference=want;theme::apply(ctx,want);self.restyle=true;}
+                if self.preference!=want{self.preference=want;theme::apply(ctx,want,self.styled_modern);self.restyle=true;}
                 None
             }
             Scene::Exit=>{if self.page!=Page::Home{self.page=Page::Home;motion::new_visit(ctx);}if self.exit==Exit::None{self.exit=Exit::Asking;}None}
@@ -460,7 +504,7 @@ impl NetSecApp{
                     let page=if kind==crate::devshots::Motion::Nav{Page::Home}else{Page::Analysis};
                     if self.page!=page{self.page=page;motion::new_visit(ctx);}
                     self.exit=Exit::None;self.entered=f64::NEG_INFINITY;
-                    if self.preference!=prefs::Theme::Light{self.preference=prefs::Theme::Light;theme::apply(ctx,prefs::Theme::Light);self.restyle=true;}
+                    if self.preference!=prefs::Theme::Light{self.preference=prefs::Theme::Light;theme::apply(ctx,prefs::Theme::Light,self.styled_modern);self.restyle=true;}
                 }
                 None
             }
@@ -518,9 +562,9 @@ impl NetSecApp{
                                     widgets::notice(ui,t,Tone::Negative,&format!("The analysis runtime did not answer: {}",self.catalog_error));
                                     if widgets::secondary(ui,t,"Reconnect",true).clicked(){refresh=true;}
                                 }
-                                let mut preference=self.preference;
+                                let (mut preference,mut look)=(self.preference,self.look);
                                 let mut cx=Cx{bridge:&bridge,theme:t,go:&mut go,catalog:&self.catalog,samples:&self.samples,refresh_catalog:&mut refresh,
-                                    power_saver:self.power_saver,focused,data_dir:&self.data,theme_preference:&mut preference,pack:self.pack.as_ref()};
+                                    power_saver:self.power_saver,focused,data_dir:&self.data,theme_preference:&mut preference,look:&mut look,look_blocker:self.blocker,pack:self.pack.as_ref()};
                                 match self.page{
                                     Page::Home=>screens::home::show(ui,&mut self.home,&mut cx),
                                     Page::Analysis=>screens::analysis::show(ui,&mut self.analysis,&mut cx),
@@ -532,6 +576,7 @@ impl NetSecApp{
                                     let origin=ctx.input(|i|i.pointer.interact_pos()).unwrap_or(screen.center());
                                     theme_to=Some((preference,origin));
                                 }
+                                if look!=self.look{self.look=look;let _=prefs::save_look(&self.data,look);}
                                 help=chrome::footer(ui,t);
                             });
                         });
@@ -552,7 +597,7 @@ impl NetSecApp{
             motion::set_scroll(&ctx,motion::Scroll{offset:self.scroll_y,max,viewport:output.inner_rect.intersect(page_clip)});
         });
         // The haze standing in for the incoming page's blur.
-        if haze>0.05{ctx.layer_painter(LayerId::background()).rect_filled(page_clip,0.0,t.p.bg.gamma_multiply((0.85*haze/22.0).min(0.85)));}
+        if haze>0.05{ctx.layer_painter(LayerId::background()).rect_filled(page_clip,0.0,t.page().gamma_multiply((0.85*haze/22.0).min(0.85)));}
         self.lap(2);
         let shown=self.pending_page.as_ref().map_or(self.page,|p|p.go.page);
         let busy=self.pending_page.is_some()||self.outgoing.is_some();

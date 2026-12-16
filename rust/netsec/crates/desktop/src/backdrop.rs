@@ -1,6 +1,7 @@
 //! The window background (web `.ambient` + `DotField.tsx`): the page colour, three aurora orbs that drift slowly while
 //! Home is in front, and a dot field that swells and turns iris around the pointer. Dots are left out from under glass,
-//! as the web build's backdrop blur hid them; panels show a faint glow where hot dots sit beneath.
+//! as the web build's backdrop blur hid them; panels show a faint glow where hot dots sit beneath. In the Modern look
+//! the page colour is a tint over the blurred desktop, the orbs are fainter and there is no dot field.
 use crate::{glass,motion,theme::Theme};
 use egui::{Color32,LayerId,Mesh,Pos2,Rect,Shape,Vec2,epaint::Vertex,layers::ShapeIdx};
 
@@ -37,7 +38,8 @@ impl Backdrop{
         if drifting{self.clock+=dt;ctx.request_repaint_after(std::time::Duration::from_millis(33));}
         let painter=ctx.layer_painter(LayerId::background());
         let screen=ctx.content_rect();
-        painter.rect_filled(screen,0.0,t.p.bg);
+        // Legacy: the opaque page; Modern: the tint over the Acrylic-blurred desktop.
+        painter.rect_filled(screen,0.0,t.page());
         let (w,h)=(screen.width(),screen.height());let (vw,vh,vmax)=(w/100.0,h/100.0,w.max(h)/100.0);
         // (rest centre, radius, colour, drift translate, drift scale, period)
         let orbs=[
@@ -63,6 +65,8 @@ impl Backdrop{
         let feather=1.0/ctx.pixels_per_point();
         let screen=ctx.content_rect();
         let glass:Vec<(Rect,bool)>=glass::take(ctx).into_iter().map(|(r,p)|(r.expand(1.0),p)).collect();
+        // The see-through look has no dot field (the desktop shows there instead).
+        if t.see_through(){self.dots=None;self.pointer=None;self.power=0.0;return;}
         // Pointer smoothing and hover power.
         let (target,dt)=ctx.input(|i|(i.pointer.latest_pos().filter(|p|screen.contains(*p)&&i.viewport().focused.unwrap_or(true)),i.stable_dt.min(0.05)));
         let (rate_pos,rate_up,rate_down)=if t.motion{(14.0,7.0,3.2)}else{(1e6,1e6,1e6)};
@@ -180,7 +184,7 @@ fn disc(mesh:&mut Mesh,c:Pos2,r:f32,color:Color32,feather:f32){
     /// pointer rebuilds it.
     #[test]fn an_unchanged_dot_field_is_reused(){
         let ctx=egui::Context::default();
-        let t=Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false};
+        let t=Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear:0.0};
         let mut b=Backdrop::default();
         let mut run=|time:f64,scroll:f32|->std::sync::Arc<Mesh>{
             let raw=egui::RawInput{time:Some(time),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(800.0,600.0))),..Default::default()};

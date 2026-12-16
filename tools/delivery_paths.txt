@@ -28,6 +28,7 @@ evaluation/test_stage_native_app.py
 # Design record and documentation.
 docs/NATIVE_APP.md
 docs/superpowers/specs/2026-12-15-native-gui-design.md
+docs/superpowers/specs/2026-12-16-modern-legacy-look-design.md
 docs/superpowers/plans/2026-12-15-native-gui.md
 
 # Delivery tooling itself.

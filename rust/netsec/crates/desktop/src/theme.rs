@@ -72,19 +72,46 @@ impl Palette{
         wc_min:hex(0x6fd6ca),wc_max:hex(0xa3a9ff),wc_close_a:hex(0xff7d93),wc_close_b:hex(0xc84a8a),
         orb_iris:rgba(0x5c66f0,0.24),orb_teal:rgba(0x28aaa0,0.13),orb_violet:rgba(0x965ae6,0.16),dot:rgba(0xc8cee8,0.11),dot_hot:rgba(0x9ea5ff,0.90),
         field:rgba(0xffffff,0.035),popup:rgba(0x141720,0.97)};
+    /// The Modern look (see-through window): the page is a tint over the Acrylic-blurred desktop, which may be anything
+    /// from pure white to pure black. Text colours are strengthened until every one keeps the 4.5:1 rule over the worst
+    /// case (white behind the dark theme, black behind the light one; `contrast_ok_over_any_desktop`). The aurora is
+    /// kept at 60 % and the dot field is dropped; the glass keeps its alpha.
+    pub const MODERN_LIGHT:Palette=Palette{muted:hex(0x404451),quiet:hex(0x404450),accent:hex(0x343a92),
+        positive:hex(0x234d34),negative:hex(0x723022),warning:hex(0x5e3d0c),
+        orb_iris:rgba(0x5c66f0,0.18),orb_teal:rgba(0x3cbeaf,0.13),orb_violet:rgba(0xaa78f0,0.13),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
+        ..Palette::LIGHT};
+    pub const MODERN_DARK:Palette=Palette{muted:hex(0xb8bcc8),quiet:hex(0xb8bcc7),accent:hex(0xb0b6ff),
+        positive:hex(0x93c7a6),negative:hex(0xf5a998),warning:hex(0xf0b45e),
+        orb_iris:rgba(0x5c66f0,0.14),orb_teal:rgba(0x28aaa0,0.08),orb_violet:rgba(0x965ae6,0.10),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
+        ..Palette::DARK};
+    pub fn of(dark:bool,modern:bool)->Palette{
+        match (dark,modern){(false,false)=>Palette::LIGHT,(true,false)=>Palette::DARK,(false,true)=>Palette::MODERN_LIGHT,(true,true)=>Palette::MODERN_DARK}
+    }
 }
+
+/// The Modern page tint's opacity over the Acrylic backdrop (the page colour at this alpha).
+pub const TINT_DARK:f32=0.80;
+pub const TINT_LIGHT:f32=0.78;
 
 /// The active look, handed to every screen. `motion` is false when Windows asks for reduced motion (no tweens,
 /// reveals or transitions); `saver` is true on battery (ambient motion such as the aurora drift and dot parallax stops,
 /// but transitions still run, as in the web build).
+///
+/// `clear` is how far the page sees through to the desktop: 0 is the Legacy look (an opaque painted page), 1 the Modern
+/// look (a tint over the Acrylic backdrop); it eases between the two when the look changes. The palette is Modern's
+/// from halfway.
 #[derive(Clone,Copy,Debug)]
-pub struct Theme{pub dark:bool,pub p:Palette,pub motion:bool,pub saver:bool}
+pub struct Theme{pub dark:bool,pub p:Palette,pub motion:bool,pub saver:bool,pub clear:f32}
 
 impl Theme{
-    pub fn of(ctx:&egui::Context,motion:bool,saver:bool)->Self{
+    pub fn of(ctx:&egui::Context,motion:bool,saver:bool,clear:f32)->Self{
         let dark=ctx.theme()==egui::Theme::Dark;
-        Self{dark,p:if dark{Palette::DARK}else{Palette::LIGHT},motion,saver}
+        Self{dark,p:Palette::of(dark,clear>=0.5),motion,saver,clear}
     }
+    /// Any of the desktop shows through (Modern, or a change of look in progress).
+    pub fn see_through(&self)->bool{self.clear>0.0}
+    /// The page colour the backdrop paints: opaque in Legacy, the theme tint over the Acrylic in Modern.
+    pub fn page(&self)->Color32{page(self.dark,self.clear)}
     /// Ambient motion (orb drift, parallax): only with motion allowed and not on battery.
     pub fn ambient(&self)->bool{self.motion&&!self.saver}
     /// Seconds for a hover/press tween, or zero when motion is reduced.
@@ -144,10 +171,17 @@ pub fn install_fonts(ctx:&egui::Context){
     ctx.set_fonts(fonts);
 }
 
-/// Applies the palette to both egui themes and selects the saved preference.
-pub fn apply(ctx:&egui::Context,preference:crate::prefs::Theme){
-    for (theme,palette) in [(egui::Theme::Light,Palette::LIGHT),(egui::Theme::Dark,Palette::DARK)]{
-        ctx.style_mut_of(theme,|style|style_for(style,palette,theme==egui::Theme::Dark));
+/// The page colour at see-through amount `clear` (0 opaque, 1 the Modern tint).
+pub fn page(dark:bool,clear:f32)->Color32{
+    let (bg,tint)=if dark{(Palette::DARK.bg,TINT_DARK)}else{(Palette::LIGHT.bg,TINT_LIGHT)};
+    let alpha=1.0-(1.0-tint)*clear.clamp(0.0,1.0);
+    Color32::from_rgba_unmultiplied(bg.r(),bg.g(),bg.b(),(alpha*255.0).round() as u8)
+}
+
+/// Applies the palette (Modern's when `modern`) to both egui themes and selects the saved preference.
+pub fn apply(ctx:&egui::Context,preference:crate::prefs::Theme,modern:bool){
+    for (theme,dark) in [(egui::Theme::Light,false),(egui::Theme::Dark,true)]{
+        ctx.style_mut_of(theme,|style|style_for(style,Palette::of(dark,modern),dark));
     }
     ctx.set_theme(match preference{crate::prefs::Theme::System=>ThemePreference::System,crate::prefs::Theme::Light=>ThemePreference::Light,crate::prefs::Theme::Dark=>ThemePreference::Dark});
 }
@@ -256,6 +290,36 @@ pub fn contrast(a:Color32,b:Color32)->f32{
             }
             assert!(contrast(p.err_ink,p.err_fill)>=4.5);
             assert!(contrast(p.warning,p.warning_bg)>=4.5);
+        }
+    }
+    /// The Modern look keeps the same rules with the desktop showing through: the page is the tint over the worst case
+    /// behind the window (pure white under the dark theme, pure black under the light one), the aurora at its Modern
+    /// strength, and every surface built on that.
+    #[test]fn contrast_ok_over_any_desktop(){
+        for (dark,p,worst) in [(false,Palette::MODERN_LIGHT,Color32::BLACK),(true,Palette::MODERN_DARK,Color32::WHITE)]{
+            let on=|base:Color32,layers:&[Color32]|layers.iter().fold(base,|c,l|c.blend(*l));
+            let bare=worst.blend(page(dark,1.0));
+            assert_eq!(page(dark,0.0),p.bg,"Legacy's page is the opaque page colour");
+            let orb=bare.blend(p.orb_iris.gamma_multiply(0.5));
+            let content=[bare,on(bare,&[p.panel,p.sheen]),on(orb,&[p.panel,p.sheen]),on(bare,&[p.glass]),on(orb,&[p.glass]),
+                on(bare,&[p.glass_strong]),on(bare,&[p.tint]),on(bare,&[p.tint_hover]),on(bare,&[p.panel,p.tint])];
+            for bg in content{
+                for (name,fg) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet),("accent",p.accent),("positive",p.positive),("negative",p.negative),("warning",p.warning)]{
+                    assert!(contrast(fg,bg)>=4.5,"dark {dark}: {name} on {bg:?}: {:.2}",contrast(fg,bg));
+                }
+            }
+            for (name,fg) in [("ink",p.ink),("muted",p.muted)]{assert!(contrast(fg,orb)>=4.5,"dark {dark}: {name} on the aurora: {:.2}",contrast(fg,orb));}
+            for bg in [on(bare,&[p.tint,p.seg_checked]),on(bare,&[p.panel,p.chip_on]),on(bare,&[p.tint,p.lens]),on(orb,&[p.tint,p.lens])]{
+                assert!(contrast(p.ink,bg)>=4.5,"dark {dark}: ink on {bg:?}: {:.2}",contrast(p.ink,bg));
+            }
+        }
+    }
+    /// The look eases: the page's alpha moves monotonically from opaque to the tint.
+    #[test]fn page_eases_from_opaque_to_the_tint(){
+        for dark in [false,true]{
+            let alphas:Vec<u8>=(0..=10).map(|k|page(dark,k as f32/10.0).a()).collect();
+            assert_eq!(alphas[0],255);assert!(alphas.windows(2).all(|w|w[1]<=w[0]));
+            assert_eq!(alphas[10],((if dark{TINT_DARK}else{TINT_LIGHT})*255.0).round() as u8);
         }
     }
 }

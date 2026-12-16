@@ -73,9 +73,20 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
                 if widgets::segmented(ui,&t,"settings-theme",&mut choice,&[(prefs::Theme::System,"System"),(prefs::Theme::Light,"Light"),(prefs::Theme::Dark,"Dark")]){
                     *cx.theme_preference=choice;
                 }
+                ui.add_space(24.0);
+                intro(ui,&t,"Modern lets the desktop show through the window, blurred. Legacy paints a solid background.");
+                ui.add_space(14.0);
+                // Unavailable here: the saved choice is kept (and applies again once Windows allows it), and the
+                // control shows the look that is actually drawn.
+                let blocked=cx.look_blocker.is_some();
+                let mut look=if blocked{prefs::Look::Legacy}else{*cx.look};
+                ui.add_enabled_ui(!blocked,|ui|{
+                    if widgets::segmented(ui,&t,"settings-look",&mut look,&[(prefs::Look::Modern,"Modern"),(prefs::Look::Legacy,"Legacy")]){*cx.look=look;}
+                });
+                if let Some(reason)=cx.look_blocker{ui.add_space(10.0);intro(ui,&t,&format!("Modern is unavailable. {reason}"));}
             }else{
                 heading_row(ui,&t,"Data folder",26.0,|_|{});
-                intro(ui,&t,"Your theme choice and the language pack's verification record are kept here.");
+                intro(ui,&t,"Your theme and look choices and the language pack's verification record are kept here.");
                 ui.add_space(18.0);
                 text_label(ui,RichText::new(data_dir.as_str()).family(egui::FontFamily::Monospace).size(12.0).color(t.p.ink),20.4,Some(true));
             }

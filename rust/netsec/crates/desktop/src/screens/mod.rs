@@ -50,6 +50,9 @@ pub struct Cx<'a>{
     pub focused:bool,
     pub data_dir:&'a std::path::Path,
     pub theme_preference:&'a mut prefs::Theme,
+    /// The saved window look, and why Modern cannot be shown here (`None` when it can).
+    pub look:&'a mut prefs::Look,
+    pub look_blocker:Option<&'static str>,
     pub pack:Option<&'a LanguagePack>,
 }
 
