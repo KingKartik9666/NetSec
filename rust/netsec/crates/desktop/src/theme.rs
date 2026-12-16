@@ -1,0 +1,261 @@
+//! NetSec's look: the "Graphite & Iris" glass palette of the web build, Inter type (bundled), and egui styling.
+use egui::{Color32,CornerRadius,FontData,FontDefinitions,FontFamily,FontId,Margin,RichText,Shadow,Stroke,TextStyle,ThemePreference};
+use std::sync::Arc;
+
+#[derive(Clone,Copy,Debug)]
+pub struct Palette{
+    pub bg:Color32,pub surface:Color32,pub raised:Color32,pub line:Color32,
+    pub ink:Color32,pub muted:Color32,pub quiet:Color32,
+    pub accent:Color32,pub on_accent:Color32,pub accent_soft:Color32,
+    pub teal:Color32,pub violet:Color32,pub positive:Color32,pub negative:Color32,
+    pub warning:Color32,pub warning_bg:Color32,pub danger_bg:Color32,
+    /// Glass materials (web `--glass-*`): nav tray / toggle fill, chrome / header band / dialog fill, the opaque
+    /// fallback, the panel base fill and its 150-degree sheen, inset tint (fields, secondary buttons) and its hover.
+    pub glass:Color32,pub glass_strong:Color32,pub glass_solid:Color32,pub panel:Color32,pub sheen:Color32,pub sheen_end:f32,
+    pub tint:Color32,pub tint_hover:Color32,
+    /// Edges: the top inset highlight, the bottom inset shade, hairline and strong borders.
+    pub rim:Color32,pub rim_low:Color32,pub glass_line:Color32,pub line_strong:Color32,
+    /// Shadows: the far soft drop and the 1-px near contact shadow.
+    pub shadow:Color32,pub shadow_near:Color32,
+    /// Quiet fills: soft blocks (key/value, JSON, chips, bubbles) and hover tint.
+    pub soft:Color32,pub hover_tint:Color32,
+    /// The nav lens fill (resting / gliding) and its top rim.
+    pub lens:Color32,pub lens_moving:Color32,pub lens_rim:Color32,
+    /// Segmented checked fill, chip checked / hover fills, nav tray during a page change.
+    pub seg_checked:Color32,pub chip_on:Color32,pub chip_hover:Color32,pub nav_busy:Color32,
+    /// Accent for filled controls (#4c54d4 in both themes) and rules (page heading, Home chapter line).
+    pub accent_strong:Color32,pub rule:Color32,pub rule_strong:Color32,
+    /// Error notice: border, fill, text.
+    pub err_line:Color32,pub err_fill:Color32,pub err_ink:Color32,
+    /// Window controls: minimise / maximise hues and the close gradient.
+    pub wc_min:Color32,pub wc_max:Color32,pub wc_close_a:Color32,pub wc_close_b:Color32,
+    /// Background: aurora orbs, the dot field, and dots lit by the pointer.
+    pub orb_iris:Color32,pub orb_teal:Color32,pub orb_violet:Color32,pub dot:Color32,pub dot_hot:Color32,
+    /// Fields and popups (aliases kept for egui visuals).
+    pub field:Color32,pub popup:Color32,
+}
+
+const fn hex(v:u32)->Color32{Color32::from_rgb((v>>16) as u8,(v>>8) as u8,v as u8)}
+/// `rgba(r,g,b,alpha)` as CSS writes it (unmultiplied).
+const fn rgba(v:u32,alpha:f32)->Color32{Color32::from_rgba_unmultiplied_const((v>>16) as u8,(v>>8) as u8,v as u8,(alpha*255.0+0.5) as u8)}
+
+/// The primary button's 135-degree gradient (both themes) and its hover variant: (offset, colour).
+pub const PRIMARY:[(f32,Color32);3]=[(0.0,hex(0x696fdb)),(0.22,hex(0x4c54d4)),(1.0,hex(0x4145b3))];
+pub const PRIMARY_HOVER:[(f32,Color32);3]=[(0.0,hex(0x7379dd)),(0.26,hex(0x4c54d4)),(1.0,hex(0x454abf))];
+
+impl Palette{
+    pub const LIGHT:Palette=Palette{bg:hex(0xeceef4),surface:hex(0xf7f8fb),raised:hex(0xffffff),line:rgba(0x141828,0.09),
+        ink:hex(0x14161d),muted:hex(0x5a6072),quiet:hex(0x5e6476),accent:hex(0x4c54d4),on_accent:hex(0xffffff),accent_soft:hex(0xe2e4fb),
+        teal:hex(0x2a9d93),violet:hex(0x7a5cf0),positive:hex(0x35744f),negative:hex(0xad4933),warning:hex(0x8a5a12),warning_bg:hex(0xfff2ea),danger_bg:hex(0xfbe9e4),
+        glass:rgba(0xffffff,0.46),glass_strong:rgba(0xffffff,0.60),glass_solid:rgba(0xf9fafd,0.92),panel:rgba(0xffffff,0.46),sheen:rgba(0xffffff,0.40),sheen_end:0.42,
+        tint:rgba(0xffffff,0.36),tint_hover:rgba(0xffffff,0.58),
+        rim:rgba(0xffffff,0.90),rim_low:rgba(0x141828,0.06),glass_line:rgba(0x141828,0.09),line_strong:rgba(0x141828,0.15),
+        shadow:rgba(0x1e2246,0.30),shadow_near:rgba(0x141828,0.04),soft:rgba(0x141828,0.04),hover_tint:rgba(0x141828,0.05),
+        lens:rgba(0xffffff,0.60),lens_moving:rgba(0xffffff,0.66),lens_rim:rgba(0xffffff,0.95),
+        seg_checked:rgba(0xd1d3f4,0.86),chip_on:rgba(0xd5d7f5,0.42),chip_hover:rgba(0xd8daf6,0.64),nav_busy:rgba(0xfafbfd,0.78),
+        accent_strong:hex(0x4c54d4),rule:hex(0xc5c8d0),rule_strong:hex(0xb7bac1),
+        err_line:hex(0xddb798),err_fill:hex(0xfff0e2),err_ink:hex(0x884d2d),
+        wc_min:hex(0x2a8d84),wc_max:hex(0x5a5fd6),wc_close_a:hex(0xe0566f),wc_close_b:hex(0x9d2f63),
+        orb_iris:rgba(0x5c66f0,0.30),orb_teal:rgba(0x3cbeaf,0.22),orb_violet:rgba(0xaa78f0,0.22),dot:rgba(0x181c2c,0.17),dot_hot:rgba(0x4c54d4,0.80),
+        field:rgba(0xffffff,0.36),popup:rgba(0xf9fafd,0.97)};
+    pub const DARK:Palette=Palette{bg:hex(0x0a0c11),surface:hex(0x11141b),raised:hex(0x171b24),line:rgba(0xffffff,0.08),
+        ink:hex(0xe8eaf1),muted:hex(0x9da3b4),quiet:hex(0x8b91a3),accent:hex(0x9ea5ff),on_accent:hex(0x0a0c11),accent_soft:hex(0x1d2140),
+        teal:hex(0x5fd3c6),violet:hex(0xb49bff),positive:hex(0x73b68c),negative:hex(0xf08067),warning:hex(0xf0b45e),warning_bg:hex(0x27160a),danger_bg:hex(0x2c1713),
+        glass:rgba(0x1c202c,0.42),glass_strong:rgba(0x181c27,0.58),glass_solid:rgba(0x141720,0.94),panel:rgba(0x141824,0.44),sheen:rgba(0xffffff,0.075),sheen_end:0.40,
+        tint:rgba(0xffffff,0.035),tint_hover:rgba(0xffffff,0.07),
+        rim:rgba(0xffffff,0.12),rim_low:rgba(0x000000,0.45),glass_line:rgba(0xffffff,0.075),line_strong:rgba(0xffffff,0.13),
+        shadow:rgba(0x000000,0.80),shadow_near:rgba(0x000000,0.40),soft:rgba(0xffffff,0.045),hover_tint:rgba(0xffffff,0.06),
+        lens:rgba(0xb5c9f7,0.11),lens_moving:rgba(0xb5c9f7,0.14),lens_rim:rgba(0xffffff,0.36),
+        seg_checked:rgba(0xb5bbff,0.29),chip_on:rgba(0x777dde,0.13),chip_hover:rgba(0x8287e1,0.20),nav_busy:rgba(0x151822,0.78),
+        accent_strong:hex(0x4c54d4),rule:hex(0x2f3239),rule_strong:hex(0x71757c),
+        err_line:hex(0xdeb796),err_fill:hex(0x261708),err_ink:hex(0xd6926f),
+        wc_min:hex(0x6fd6ca),wc_max:hex(0xa3a9ff),wc_close_a:hex(0xff7d93),wc_close_b:hex(0xc84a8a),
+        orb_iris:rgba(0x5c66f0,0.24),orb_teal:rgba(0x28aaa0,0.13),orb_violet:rgba(0x965ae6,0.16),dot:rgba(0xc8cee8,0.11),dot_hot:rgba(0x9ea5ff,0.90),
+        field:rgba(0xffffff,0.035),popup:rgba(0x141720,0.97)};
+}
+
+/// The active look, handed to every screen. `motion` is false when Windows asks for reduced motion (no tweens,
+/// reveals or transitions); `saver` is true on battery (ambient motion such as the aurora drift and dot parallax stops,
+/// but transitions still run, as in the web build).
+#[derive(Clone,Copy,Debug)]
+pub struct Theme{pub dark:bool,pub p:Palette,pub motion:bool,pub saver:bool}
+
+impl Theme{
+    pub fn of(ctx:&egui::Context,motion:bool,saver:bool)->Self{
+        let dark=ctx.theme()==egui::Theme::Dark;
+        Self{dark,p:if dark{Palette::DARK}else{Palette::LIGHT},motion,saver}
+    }
+    /// Ambient motion (orb drift, parallax): only with motion allowed and not on battery.
+    pub fn ambient(&self)->bool{self.motion&&!self.saver}
+    /// Seconds for a hover/press tween, or zero when motion is reduced.
+    pub fn tween(&self,seconds:f32)->f32{if self.motion{seconds}else{0.0}}
+}
+
+/// Type scale (about 1.25 per step for running text; the display sizes follow the web build).
+pub mod size{
+    pub const SMALL:f32=12.0;pub const BODY:f32=13.5;pub const LEAD:f32=15.0;pub const H3:f32=20.0;pub const H2:f32=24.0;pub const H1:f32=34.0;pub const DISPLAY:f32=46.0;
+    /// Page titles ("CSV analysis.").
+    pub const PAGE:f32=56.0;
+}
+
+pub fn medium()->FontFamily{FontFamily::Name("medium".into())}
+pub fn semibold()->FontFamily{FontFamily::Name("semibold".into())}
+pub fn bold()->FontFamily{FontFamily::Name("bold".into())}
+/// Inter Display (optical size 32) for headings.
+pub fn display()->FontFamily{FontFamily::Name("display".into())}
+pub fn display_bold()->FontFamily{FontFamily::Name("display-bold".into())}
+pub fn display_heavy()->FontFamily{FontFamily::Name("display-heavy".into())}
+
+/// Inter (bundled, SIL OFL; static instances of the web build's variable font), then Segoe UI and egui's fonts for
+/// any glyph Inter lacks. Monospace: Consolas or Cascadia Mono.
+pub fn install_fonts(ctx:&egui::Context){
+    let mut fonts=FontDefinitions::default();
+    let fallback=fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut add=|name:&str,bytes:&'static [u8]|{fonts.font_data.insert(name.into(),Arc::new(FontData::from_static(bytes)));};
+    add("inter",include_bytes!("../assets/fonts/Inter-Regular.ttf"));
+    add("inter-medium",include_bytes!("../assets/fonts/Inter-Medium.ttf"));
+    add("inter-semibold",include_bytes!("../assets/fonts/Inter-SemiBold.ttf"));
+    add("inter-bold",include_bytes!("../assets/fonts/Inter-Bold.ttf"));
+    add("inter-display",include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"));
+    add("inter-display-bold",include_bytes!("../assets/fonts/InterDisplay-Bold.ttf"));
+    add("inter-display-heavy",include_bytes!("../assets/fonts/InterDisplay-ExtraBold.ttf"));
+    let windows=std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(||"C:\\Windows".into()).join("Fonts");
+    let load=|name:&str|std::fs::read(windows.join(name)).ok();
+    let mut tail=Vec::new();
+    if let Some(bytes)=load("segoeui.ttf"){fonts.font_data.insert("segoe".into(),Arc::new(FontData::from_owned(bytes)));tail.push("segoe".to_string());}
+    if let Some(bytes)=load("seguisym.ttf"){fonts.font_data.insert("segoe-symbol".into(),Arc::new(FontData::from_owned(bytes)));tail.push("segoe-symbol".to_string());}
+    tail.extend(fallback);
+    let chain=|first:&str|->Vec<String>{let mut v=vec![first.to_string()];v.extend(tail.iter().cloned());v};
+    fonts.families.insert(FontFamily::Proportional,chain("inter"));
+    fonts.families.insert(medium(),chain("inter-medium"));
+    fonts.families.insert(semibold(),chain("inter-semibold"));
+    fonts.families.insert(bold(),chain("inter-bold"));
+    fonts.families.insert(display(),chain("inter-display"));
+    fonts.families.insert(display_bold(),chain("inter-display-bold"));
+    fonts.families.insert(display_heavy(),chain("inter-display-heavy"));
+    // Consolas first: the web build's `ui-monospace, monospace` resolves to it in Chromium on Windows (0.55 em wide;
+    // Cascadia Mono is 0.586 em and heavier).
+    for name in ["consola.ttf","CascadiaMono.ttf"]{
+        if let Some(bytes)=load(name){
+            fonts.font_data.insert("mono".into(),Arc::new(FontData::from_owned(bytes)));
+            fonts.families.entry(FontFamily::Monospace).or_default().insert(0,"mono".into());break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// Applies the palette to both egui themes and selects the saved preference.
+pub fn apply(ctx:&egui::Context,preference:crate::prefs::Theme){
+    for (theme,palette) in [(egui::Theme::Light,Palette::LIGHT),(egui::Theme::Dark,Palette::DARK)]{
+        ctx.style_mut_of(theme,|style|style_for(style,palette,theme==egui::Theme::Dark));
+    }
+    ctx.set_theme(match preference{crate::prefs::Theme::System=>ThemePreference::System,crate::prefs::Theme::Light=>ThemePreference::Light,crate::prefs::Theme::Dark=>ThemePreference::Dark});
+}
+
+/// The egui theme a preference resolves to right now.
+pub fn resolves_dark(ctx:&egui::Context,preference:crate::prefs::Theme)->bool{
+    match preference{crate::prefs::Theme::Light=>false,crate::prefs::Theme::Dark=>true,
+        crate::prefs::Theme::System=>ctx.system_theme().map_or(ctx.theme()==egui::Theme::Dark,|t|t==egui::Theme::Dark)}
+}
+
+fn style_for(style:&mut egui::Style,p:Palette,dark:bool){
+    use TextStyle::*;
+    style.text_styles=[(Small,FontId::proportional(size::SMALL)),(Body,FontId::proportional(size::BODY)),(Button,FontId::new(size::BODY,medium())),
+        (Heading,FontId::new(size::H2,display())),(Monospace,FontId::monospace(13.0))].into();
+    style.spacing.item_spacing=egui::vec2(10.0,10.0);
+    style.spacing.button_padding=egui::vec2(14.0,10.0);
+    style.spacing.interact_size.y=36.0;
+    style.spacing.combo_height=320.0;
+    style.spacing.menu_margin=Margin::same(8);
+    style.spacing.scroll=egui::style::ScrollStyle{bar_width:8.0,floating:true,..egui::style::ScrollStyle::floating()};
+    let v=&mut style.visuals;
+    *v=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
+    v.dark_mode=dark;
+    v.panel_fill=p.bg;v.window_fill=p.popup;v.extreme_bg_color=p.tint;v.faint_bg_color=p.soft;
+    v.text_edit_bg_color=Some(p.tint);
+    v.override_text_color=Some(p.ink);v.weak_text_color=Some(p.muted);
+    v.hyperlink_color=p.accent;v.warn_fg_color=p.warning;v.error_fg_color=p.negative;
+    v.selection.bg_fill=if dark{rgba(0x7882ff,0.34)}else{rgba(0x5c66f0,0.22)};v.selection.stroke=Stroke::new(1.5,p.accent);
+    v.window_corner_radius=CornerRadius::same(16);v.menu_corner_radius=CornerRadius::same(14);
+    v.window_stroke=Stroke::new(1.0,p.glass_line);
+    v.window_shadow=Shadow{offset:[0,18],blur:40,spread:0,color:p.shadow.gamma_multiply(0.5)};
+    v.popup_shadow=Shadow{offset:[0,12],blur:30,spread:0,color:p.shadow.gamma_multiply(0.45)};
+    v.collapsing_header_frame=false;
+    let radius=CornerRadius::same(12);
+    let w=&mut v.widgets;
+    w.noninteractive.bg_fill=p.soft;w.noninteractive.weak_bg_fill=p.soft;w.noninteractive.bg_stroke=Stroke::new(1.0,p.glass_line);
+    w.noninteractive.fg_stroke=Stroke::new(1.0,p.ink);w.noninteractive.corner_radius=radius;
+    for (state,fill,stroke) in [(&mut w.inactive,p.tint,p.line_strong),(&mut w.hovered,p.tint_hover,p.accent.gamma_multiply(0.4)),(&mut w.active,p.tint_hover,p.accent.gamma_multiply(0.7)),(&mut w.open,p.tint_hover,p.accent.gamma_multiply(0.7))]{
+        state.bg_fill=fill;state.weak_bg_fill=fill;state.bg_stroke=Stroke::new(1.0,stroke);state.fg_stroke=Stroke::new(1.4,p.ink);state.corner_radius=radius;state.expansion=0.0;
+    }
+    v.text_cursor.stroke=Stroke::new(2.0,p.accent);
+}
+
+/// Text helpers so screens share one type scale. Headings use Inter Display with the web build's tight tracking.
+/// A heading: Medium weight with tight tracking below 32 px (panel titles, card titles), Inter Display SemiBold above.
+pub fn title(text:impl Into<String>,size:f32)->RichText{
+    let family=if size>=32.0{display()}else{medium()};
+    RichText::new(text).family(family).size(size).extra_letter_spacing(tracking(size))
+}
+/// Letter spacing (the web build: -.045em page titles, about -.03em for 20-30 px headings).
+pub fn tracking(size:f32)->f32{
+    if size>=size::PAGE{-0.045*size}else if size>=19.0{-0.032*size}else if size>=16.0{-0.018*size}else{0.0}
+}
+/// A small uppercase label with .16em tracking (the web build's eyebrows: "COMPARE / EXPLAIN / UNDERSTAND").
+pub fn eyebrow(text:&str,t:&Theme)->RichText{
+    RichText::new(text.to_uppercase()).family(bold()).size(11.0).extra_letter_spacing(11.0*0.16).color(t.p.muted)
+}
+pub fn body(text:impl Into<String>)->RichText{RichText::new(text).size(size::BODY)}
+pub fn lead(text:impl Into<String>,t:&Theme)->RichText{RichText::new(text).size(size::LEAD).color(t.p.muted)}
+pub fn muted(text:impl Into<String>,t:&Theme)->RichText{RichText::new(text).size(size::BODY).color(t.p.muted)}
+pub fn small(text:impl Into<String>,t:&Theme)->RichText{RichText::new(text).size(size::SMALL).color(t.p.quiet)}
+pub fn mono(text:impl Into<String>,t:&Theme)->RichText{RichText::new(text).monospace().size(12.5).color(t.p.muted)}
+
+/// Standard content margins.
+pub const PAGE_MARGIN:Margin=Margin{left:48,right:48,top:0,bottom:24};
+pub const MAX_WIDTH:f32=1600.0;
+
+/// WCAG relative-luminance contrast ratio.
+pub fn contrast(a:Color32,b:Color32)->f32{
+    fn lum(c:Color32)->f32{
+        let ch=|v:u8|{let s=v as f32/255.0;if s<=0.03928{s/12.92}else{((s+0.055)/1.055).powf(2.4)}};
+        0.2126*ch(c.r())+0.7152*ch(c.g())+0.0722*ch(c.b())
+    }
+    let (x,y)=(lum(a),lum(b));(x.max(y)+0.05)/(x.min(y)+0.05)
+}
+
+#[cfg(test)]mod tests{
+    use super::*;
+    /// Text must stay legible where it is actually drawn: every text colour on the page, panels (with their sheen,
+    /// also over the aurora at half strength), glass, insets and tints; ink on the selected nav lens, segment and chip;
+    /// ink and muted on bare aurora. The accent is used on the bare aurora only for large text and glyphs (3:1).
+    #[test]fn contrast_ok(){
+        for p in [Palette::LIGHT,Palette::DARK]{
+            let orb=p.bg.blend(p.orb_iris.gamma_multiply(0.5));
+            let on=|base:Color32,layers:&[Color32]|layers.iter().fold(base,|c,l|c.blend(*l));
+            let content=[p.bg,p.surface,p.raised,on(p.bg,&[p.panel,p.sheen]),on(orb,&[p.panel,p.sheen]),on(p.bg,&[p.glass]),on(orb,&[p.glass]),
+                on(p.bg,&[p.glass_strong]),on(p.bg,&[p.tint]),on(p.bg,&[p.tint_hover]),on(p.bg,&[p.panel,p.tint])];
+            for bg in content{
+                for (name,fg) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet),("accent",p.accent),("positive",p.positive),("negative",p.negative)]{
+                    assert!(contrast(fg,bg)>=4.5,"{name} on {bg:?}: {:.2}",contrast(fg,bg));
+                }
+            }
+            for (name,fg) in [("ink",p.ink),("muted",p.muted)]{assert!(contrast(fg,orb)>=4.5,"{name} on the aurora: {:.2}",contrast(fg,orb));}
+            assert!(contrast(p.accent,orb)>=3.0);
+            for bg in [on(p.bg,&[p.tint,p.seg_checked]),on(p.bg,&[p.panel,p.chip_on]),on(p.bg,&[p.tint,p.lens]),on(orb,&[p.tint,p.lens])]{
+                assert!(contrast(p.ink,bg)>=4.5,"ink on {bg:?}: {:.2}",contrast(p.ink,bg));
+            }
+            assert!(contrast(p.on_accent,p.accent)>=4.5);
+            // The 135-degree gradient's pale first stop is a corner highlight: with the label padded in from the left
+            // edge, the earliest glyph sits at about 10 % along the gradient.
+            for g in [PRIMARY,PRIMARY_HOVER]{
+                let (a,b)=(g[0],g[1]);let k=(0.1-a.0)/(b.0-a.0);
+                let lerp=|x:u8,y:u8|(x as f32+(y as f32-x as f32)*k).round() as u8;
+                let first=Color32::from_rgb(lerp(a.1.r(),b.1.r()),lerp(a.1.g(),b.1.g()),lerp(a.1.b(),b.1.b()));
+                for stop in [first,g[1].1,g[2].1]{assert!(contrast(Color32::WHITE,stop)>=4.5,"white on {stop:?}: {:.2}",contrast(Color32::WHITE,stop));}
+            }
+            assert!(contrast(p.err_ink,p.err_fill)>=4.5);
+            assert!(contrast(p.warning,p.warning_bg)>=4.5);
+        }
+    }
+}

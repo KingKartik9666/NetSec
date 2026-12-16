@@ -1,0 +1,36 @@
+# Explicit, reviewed allowlist for tools/sync_delivery.py: workspace paths that may be copied into the
+# source-delivery checkout (artifacts/github_delivery/NetSec). One POSIX path per line, relative to the
+# project root; a trailing "/" copies a directory recursively. Never list artifacts/, data, models, .tools,
+# target/ or secrets: the script refuses them anyway. Review every addition before syncing.
+
+# Native desktop app (Rust + egui), 15-16 Dec 2026: the new crate and the workspace lock that adds it.
+rust/netsec/Cargo.toml
+rust/netsec/Cargo.lock
+rust/netsec/rust-toolchain.toml
+rust/netsec/crates/desktop/
+
+# Runtime changes the desktop app depends on: the transport-free service layer (service.rs, used by the
+# desktop screens), the HTTP adapter rewritten on top of it, and the optional language pack (missing GGUF is
+# "not installed", not an integrity failure).
+rust/netsec/crates/runtime/src/lib.rs
+rust/netsec/crates/runtime/src/service.rs
+rust/netsec/crates/runtime/src/transport.rs
+rust/netsec/crates/runtime/src/assets.rs
+rust/netsec/crates/runtime/src/language/server.rs
+
+# Build, stage and launch the native app (stage_native_app.py now stages bin/NetSec.exe, so the build
+# script and the launcher must move with it).
+tools/stage_native_app.py
+tools/build_native_desktop.py
+run_desktop.py
+evaluation/test_stage_native_app.py
+
+# Design record and documentation.
+docs/NATIVE_APP.md
+docs/superpowers/specs/2026-12-15-native-gui-design.md
+docs/superpowers/plans/2026-12-15-native-gui.md
+
+# Delivery tooling itself.
+tools/sync_delivery.py
+tools/delivery_paths.txt
+evaluation/test_sync_delivery.py

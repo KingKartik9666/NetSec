@@ -54,14 +54,13 @@ def llama_files():
             yield ROOT / folder / name, folder / name
 
 
+EXECUTABLE = (ROOT / "rust/netsec/target/release/NetSec.exe", Path("bin/NetSec.exe"))
+
+
 def selected_files():
-    yield ROOT / "rust/netsec/target/release/netsec-runtime.exe", Path("bin/netsec-runtime.exe")
-    frontend = ROOT / "rust/netsec/web/dist"
-    if not (frontend / "index.html").is_file():
-        raise ValueError("Build the React renderer first: npm --prefix rust/netsec/web run build")
-    for file in frontend.rglob("*"):
-        if file.is_file():
-            yield file, file.relative_to(ROOT)
+    # The native Windows app (crates/desktop) hosts the runtime in-process and draws its own interface; there is
+    # no web renderer to stage. The same executable also runs as the isolated prediction worker.
+    yield EXECUTABLE
     exported = ROOT / "artifacts/application/native_models_v1"
     for file in exported.rglob("*"):
         if file.is_file() and not file.name.startswith("golden"):
@@ -83,6 +82,8 @@ def selected_files():
     override = os.environ.get("VCREDIST_ROOT")
     candidates = sorted((Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) /
                          "Microsoft Visual Studio").glob("*/*/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT"))
+    # Build Tools installed inside the project (.tools/BuildTools) are preferred when present.
+    candidates += sorted((ROOT / ".tools/BuildTools/VC/Redist/MSVC").glob("*/x64/Microsoft.VC143.CRT"))
     if not override and not candidates:
         raise ValueError("Set VCREDIST_ROOT to the licensed x64 Microsoft.VC143.CRT redistributable directory")
     redist = Path(override) if override else candidates[-1]
@@ -90,12 +91,11 @@ def selected_files():
         # Both llama-server builds need the CRT on a clean machine; closure() pins these beside each server too.
         yield redist / name, NATIVE / name
         yield redist / name, CUDA / name
-        # netsec-runtime.exe has its own loader search directory. A DLL nested
+        # NetSec.exe has its own loader search directory. A DLL nested
         # beside llama.cpp does not satisfy the Rust executable's direct imports.
         yield redist / name, Path("bin") / name
-    yield ROOT / "framework/app/static/fonts/LICENSE.txt", Path("licenses/Inter-OFL.txt")
-    for package in ("react", "react-dom"):
-        yield ROOT / "rust/netsec/web/node_modules" / package / "LICENSE", Path("licenses") / f"{package}-MIT.txt"
+    # Inter is embedded in NetSec.exe (crates/desktop/assets/fonts); its OFL licence ships beside the app.
+    yield ROOT / "rust/netsec/crates/desktop/assets/fonts/Inter-OFL.txt", Path("licenses/Inter-OFL.txt")
     # The live 77-class model (owner, 3 Nov 2026). The retired xgboost_partial and packet_live bundles stay on disk,
     # unused and unsealed; golden_live77.json is a test fixture and is not shipped.
     bundle = Path("artifacts/application/live_models_v1/live77_xgboost") / "bundle.json"
@@ -138,7 +138,10 @@ def main():
     selected = list(selected_files())
     if args.seal_only:
         # Development executable occupies the build output, not packaged bin/.
-        paths = [source.relative_to(ROOT) for source, _ in selected if source.is_relative_to(ROOT)]
+        # The development executable is rebuilt constantly and is the process doing the checking, so the
+        # development seal covers the runtime resources only; the packaged seal also covers bin/NetSec.exe.
+        paths = [source.relative_to(ROOT) for source, _ in selected
+                 if source.is_relative_to(ROOT) and source != EXECUTABLE[0]]
         manifest = seal(ROOT, paths)
         target = ROOT
     else:

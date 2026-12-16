@@ -1,11 +1,8 @@
 //! Authenticated loopback HTTP adapter. Domain and inference do not depend on axum.
-use crate::{application::Application,analysis};
+use crate::application::Application;
 use axum::{Router,Json,body::Body,extract::{State,Path,Query,DefaultBodyLimit,rejection::JsonRejection},http::{StatusCode,Request,HeaderMap,header},response::{IntoResponse,Response,sse::{Event,KeepAlive,Sse}},routing::{get,post},middleware::{self,Next}};
-use netsec_core::input;
-use netsec_explain::{Method,Settings,Evaluation};
 use serde::Deserialize;
 use serde_json::{json,Value};
-use sha2::{Digest,Sha256};
 use std::{path::PathBuf,sync::{Arc,atomic::Ordering},io::{BufRead,Write}};
 
 #[derive(Clone)] struct Server {app:Arc<Application>,token:String,port:u16}
@@ -74,79 +71,26 @@ async fn asset(State(state):State<Server>,Path(name):Path<String>)->Result<Respo
         "css"=>"text/css; charset=utf-8","mjs"|"js"=>"application/javascript; charset=utf-8","svg"=>"image/svg+xml","woff2"=>"font/woff2","png"=>"image/png",_=>return Err(ApiError(StatusCode::NOT_FOUND,"Asset type not served".into()))};
     let bytes=std::fs::read(selected).map_err(|e|e.to_string())?;Ok(([(header::CONTENT_TYPE,mime)],bytes).into_response())
 }
-#[derive(Deserialize)]struct JobRequest{#[serde(default)]model_ids:Vec<String>,#[serde(default)]mode:String,sample_id:Option<String>,rows:Option<Vec<Vec<Option<f64>>>>,csv:Option<String>}
+use crate::service::{self,Failure,JobRequest,EvidenceRequest,LiveStart,LiveEnglish,ChatMessage,ChatReset};
+impl From<Failure> for ApiError{fn from(f:Failure)->Self{Self(StatusCode::from_u16(f.status).unwrap_or(StatusCode::BAD_REQUEST),f.message)}}
+fn blocking_failure(e:tokio::task::JoinError)->ApiError{ApiError(StatusCode::SERVICE_UNAVAILABLE,e.to_string())}
 async fn create_job(State(state):State<Server>,body:Result<Json<JobRequest>,JsonRejection>)->Result<(StatusCode,Json<Value>),ApiError>{
-    let request=payload(body)?;let info=state.app.catalog.summaries();let schema=&info.first().ok_or("No compatible models".to_string())?.feature_names;
-    if usize::from(request.sample_id.is_some())+usize::from(request.rows.is_some())+usize::from(request.csv.is_some())!=1{return Err("Supply exactly one sample, prepared row batch or CSV".to_string().into());}
-    let snapshot=if let Some(id)=request.sample_id {
-        let sample=state.app.samples["rows"].as_array().ok_or("Samples unavailable".to_string())?.iter().find(|v|v["id"].as_str()==Some(&id)).ok_or("Sample does not belong to this schema".to_string())?;
-        let row:Vec<Option<f64>>=serde_json::from_value(sample["values"].clone()).map_err(|e|e.to_string())?;
-        input::snapshot(vec![row],schema,&format!("validation_sample:{id}"))?
-    }else if let Some(csv)=request.csv {input::parse_csv(&csv,schema)?}else{input::snapshot(request.rows.unwrap_or_default(),schema,"prepared_rows")?};
-    let ids=if request.mode=="extensive"{info.iter().map(|v|v.id.clone()).collect::<Vec<_>>()}else if request.mode=="selected"||request.mode.is_empty(){request.model_ids}else{return Err("Unknown analysis mode".to_string().into());};
-    let mut unique=std::collections::BTreeSet::new();let mut models=Vec::new();
-    for id in ids{if !unique.insert(id.clone()){continue;}let model=info.iter().find(|m|m.id==id).ok_or(format!("Unknown visible model {id}"))?;
-        models.push((id,model.label.clone(),model.artifact_sha256.clone()));}
-    let (job,new)=state.app.jobs.create(snapshot,models)?;
-    if new{analysis::enqueue(state.app.clone(),job.clone());}
-    Ok((StatusCode::ACCEPTED,Json(serde_json::to_value(job.view()).map_err(|e|e.to_string())?)))
+    Ok((StatusCode::ACCEPTED,Json(service::create_job(&state.app,payload(body)?)?)))
 }
-async fn get_job(State(state):State<Server>,Path(id):Path<String>)->Result<Json<Value>,ApiError>{let job=state.app.jobs.get(&id)?;Ok(Json(serde_json::to_value(job.view()).map_err(|e|e.to_string())?))}
-async fn cancel_job(State(state):State<Server>,Path(id):Path<String>)->Result<Json<Value>,ApiError>{let job=state.app.jobs.get(&id)?;job.cancel();Ok(Json(serde_json::to_value(job.view()).map_err(|e|e.to_string())?))}
-#[derive(Deserialize)]struct EvidenceRequest{job_id:String,model_id:String,#[serde(default)]row_index:usize,method:Option<String>,explanation:Option<Value>}
+async fn get_job(State(state):State<Server>,Path(id):Path<String>)->Result<Json<Value>,ApiError>{Ok(Json(service::job(&state.app,&id)?))}
+async fn cancel_job(State(state):State<Server>,Path(id):Path<String>)->Result<Json<Value>,ApiError>{Ok(Json(service::cancel_job(&state.app,&id)?))}
 async fn explain(State(state):State<Server>,body:Result<Json<EvidenceRequest>,JsonRejection>)->Result<Json<Value>,ApiError>{
-    let request=payload(body)?;let method=Method::parse(request.method.as_deref().unwrap_or("shap"))?;
-    let job=state.app.jobs.get(&request.job_id)?;let (row,prediction)=job.observation(&request.model_id,request.row_index)?;
-    let permit=state.app.explanation_slots.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"Another explanation is running; predictions remain available".into()))?;
-    let app=state.app.clone();
-    let output=tokio::task::spawn_blocking(move||->Result<Value,String>{
-        let _permit=permit;let model=app.catalog.load_model(&request.model_id).map_err(|e|e.to_string())?;
-        let target=prediction["class_index"].as_u64().ok_or("Prediction has no target class")? as usize;
-        let mut output=if method==Method::Shap {if let Some(tree)=model.tree_explanation(&row,target).map_err(|e|e.to_string())?{
-            json!({"method":"shap","method_label":"Exact native TreeSHAP","target_label":model.info().classes[target],"scope":"selected_model_raw_class_margin","units":tree.units,
-                "features":tree.contributions.iter().enumerate().map(|(i,v)|json!({"feature":model.info().feature_names[i],"value":row[i].is_finite().then_some(row[i]),"contribution":v})).collect::<Vec<_>>(),
-                "quality":{"reconstruction_error":tree.reconstruction_error},"details":{"bias":tree.bias,"margin":tree.margin},
-                "warnings":["Contributions reconstruct the selected model's raw class margin, not calibrated probability or causal effects."]})
-        }else{generic_explanation(&app,&model,method,&row,target,&job.cancelled)?}}else{generic_explanation(&app,&model,method,&row,target,&job.cancelled)?};
-        if job.cancelled.load(Ordering::Acquire){return Err("Explanation cancelled".into());}
-        output["job_id"]=json!(request.job_id);output["input_id"]=json!(job.input.id);output["model_id"]=json!(request.model_id);output["row_index"]=json!(request.row_index);output["artifact_sha256"]=json!(model.info().artifact_sha256);
-        let identity=format!("{:x}",Sha256::digest(serde_json::to_vec(&output).map_err(|e|e.to_string())?));output["explanation_id"]=json!(identity);
-        let mut saved=app.explanations.lock().map_err(|_|"Explanation store unavailable")?;
-        if saved.len()>=64{if let Some(key)=saved.keys().next().cloned(){saved.remove(&key);}}
-        saved.insert(identity,output.clone());Ok(output)
-    }).await.map_err(|e|ApiError(StatusCode::SERVICE_UNAVAILABLE,e.to_string()))?.map_err(|e|ApiError(StatusCode::SERVICE_UNAVAILABLE,e))?;
-    Ok(Json(output))
-}
-fn generic_explanation(app:&Application,model:&netsec_models::LoadedModel,method:Method,row:&[f64],target:usize,cancel:&std::sync::atomic::AtomicBool)->Result<Value,String>{
-    let settings=Settings{budget:64,seed:42,target_index:target,target_label:model.info().classes[target].clone(),units:if model.info().kind=="hem"{"class_decision_indicator"}else{"calibrated_class_probability"}.into()};
-    let evaluate=|row:&[f64]|{let result=model.predict(row).map_err(|e|e.to_string())?;let score=result.probabilities.as_ref().map(|p|p[target]).unwrap_or_else(||usize::from(result.predicted==target) as f64);Ok(Evaluation{score,class_index:result.predicted})};
-    netsec_explain::explain_prediction(method,row,&app.reference,&settings,&evaluate,cancel)
+    let request=payload(body)?;let app=state.app.clone();
+    Ok(Json(tokio::task::spawn_blocking(move||service::explain(&app,request)).await.map_err(blocking_failure)??))
 }
 async fn english(State(state):State<Server>,body:Result<Json<EvidenceRequest>,JsonRejection>)->Result<Json<Value>,ApiError>{
-    let request=payload(body)?;let job=state.app.jobs.get(&request.job_id)?;
-    let explanation=if let Some(value)=request.explanation{
-        let id=value["explanation_id"].as_str().ok_or("Use an explanation generated by this app session".to_string())?;
-        let saved=state.app.explanations.lock().map_err(|_|"Explanation store unavailable".to_string())?.get(id).cloned().ok_or("Explanation expired; request it again".to_string())?;
-        if saved["job_id"]!=request.job_id||saved["model_id"]!=request.model_id||saved["row_index"]!=request.row_index{return Err("Explanation does not belong to this input/model/row".to_string().into());}Some(saved)
-    }else{None};
-    let permit=state.app.language_slots.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"Local language model is busy".into()))?;
-    let app=state.app.clone();let output=tokio::task::spawn_blocking(move||{let _permit=permit;crate::language::generate(&app,&job,&request.model_id,request.row_index,explanation.as_ref())}).await.map_err(|e|e.to_string())?
-        .map_err(|e|ApiError(StatusCode::SERVICE_UNAVAILABLE,e))?;Ok(Json(output))
+    let request=payload(body)?;let app=state.app.clone();
+    Ok(Json(tokio::task::spawn_blocking(move||service::english(&app,request)).await.map_err(blocking_failure)??))
 }
-#[derive(Deserialize)]struct LiveStart{adapter_id:String,mode:String}
-async fn live_start(State(state):State<Server>,body:Result<Json<LiveStart>,JsonRejection>)->Result<Json<Value>,ApiError>{let v=payload(body)?;Ok(Json(state.app.live.start(&v.adapter_id,&v.mode)?))}
-#[derive(Deserialize)]struct LiveEnglish{observation_id:String,model_id:String}
+async fn live_start(State(state):State<Server>,body:Result<Json<LiveStart>,JsonRejection>)->Result<Json<Value>,ApiError>{Ok(Json(service::live_start(&state.app,payload(body)?)?))}
 async fn live_english(State(state):State<Server>,body:Result<Json<LiveEnglish>,JsonRejection>)->Result<Json<Value>,ApiError>{
-    let request=payload(body)?;let prediction=state.app.live.evidence(&request.observation_id,&request.model_id)?;
-    let permit=state.app.language_slots.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"Local language model is busy".into()))?;
-    let app=state.app.clone();
-    let output=tokio::task::spawn_blocking(move||->Result<Value,String>{
-        let _permit=permit;let label=crate::live::model_label(&request.model_id)?;
-        let (class_count,classes,features)=crate::language::live_schema(&prediction);
-        let output=crate::language::generate_evidence(&app,&prediction,label,prediction.get("explanation"),app.live.cancellation(),
-            json!({"observation_id":request.observation_id,"model_id":request.model_id}),class_count,&classes,&features)?;
-        app.live.evidence(&request.observation_id,&request.model_id).map_err(|_|"The live observation changed during generation; request English for the current window".to_owned())?;Ok(output)
-    }).await.map_err(|e|e.to_string())?.map_err(|e|ApiError(StatusCode::SERVICE_UNAVAILABLE,e))?;Ok(Json(output))
+    let request=payload(body)?;let app=state.app.clone();
+    Ok(Json(tokio::task::spawn_blocking(move||service::live_english(&app,request)).await.map_err(blocking_failure)??))
 }
 async fn window_action(Path(action):Path<String>)->Result<Json<Value>,ApiError>{
     if std::env::var_os("NETSEC_DESKTOP").is_none(){return Err("Native window controls require the desktop shell".to_string().into());}
@@ -156,14 +100,9 @@ async fn window_action(Path(action):Path<String>)->Result<Json<Value>,ApiError>{
 }
 async fn not_found()->impl IntoResponse{ApiError(StatusCode::NOT_FOUND,"Route not found".into())}
 
-async fn chat_context(State(state):State<Server>,body:Result<Json<crate::chat::ContextRequest>,JsonRejection>)->Result<Json<Value>,ApiError>{Ok(Json(state.app.chat.create(&state.app,payload(body)?)?))}
-#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct ChatMessage{context_id:String,#[serde(default)]message:Option<String>,revision:u64,#[serde(default)]initial:bool}
+async fn chat_context(State(state):State<Server>,body:Result<Json<crate::chat::ContextRequest>,JsonRejection>)->Result<Json<Value>,ApiError>{Ok(Json(service::chat_create(&state.app,payload(body)?)?))}
 /// Returns the context view at once (`busy`, `pending`); the turn's worker holds the `language_slots` permit until it ends.
-async fn chat_send(State(state):State<Server>,body:Result<Json<ChatMessage>,JsonRejection>)->Result<Json<Value>,ApiError>{
-    let request=payload(body)?;let context=state.app.chat.get(&request.context_id)?;
-    let permit=state.app.language_slots.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"Local language model is busy; wait for the current answer or clear its chat".into()))?;
-    Ok(Json(context.start(&state.app,request.message.as_deref(),request.initial,request.revision,Some(permit)).map_err(|e|ApiError(StatusCode::SERVICE_UNAVAILABLE,e))?))
-}
+async fn chat_send(State(state):State<Server>,body:Result<Json<ChatMessage>,JsonRejection>)->Result<Json<Value>,ApiError>{Ok(Json(service::chat_send(&state.app,payload(body)?)?))}
 /// Server-sent `view` events for one context while a turn runs (see `chat::events`); `GET /api/v1/chat/contexts/{id}` stays the polling fallback.
 async fn chat_events(State(state):State<Server>,Path(id):Path<String>)->Result<Response,ApiError>{
     use futures_util::StreamExt;
@@ -171,8 +110,7 @@ async fn chat_events(State(state):State<Server>,Path(id):Path<String>)->Result<R
     let stream=crate::chat::events(context,move||app.stopping.load(Ordering::Acquire)).map(|view|Ok::<_,std::convert::Infallible>(Event::default().event("view").data(view.to_string())));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
 }
-#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct ChatReset{context_id:String}
-async fn chat_reset(State(state):State<Server>,body:Result<Json<ChatReset>,JsonRejection>)->Result<Json<Value>,ApiError>{let request=payload(body)?;Ok(Json(state.app.chat.get(&request.context_id)?.reset()))}
+async fn chat_reset(State(state):State<Server>,body:Result<Json<ChatReset>,JsonRejection>)->Result<Json<Value>,ApiError>{Ok(Json(service::chat_reset(&state.app,payload(body)?)?))}
 
 pub async fn serve(root:PathBuf,port:u16,parent_stdin:bool,browser:bool)->Result<(),String>{
     let app=Application::load(root)?;let listener=tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|e|e.to_string())?;
@@ -186,9 +124,9 @@ pub async fn serve(root:PathBuf,port:u16,parent_stdin:bool,browser:bool)->Result
         for line in std::io::stdin().lock().lines(){let Ok(line)=line else{break;};if line=="shutdown"{break;}
             if line.len()<4096{if let Ok(v)=serde_json::from_str::<Value>(&line){if v["type"]=="window_state"{*app.window.lock().unwrap_or_else(|e|e.into_inner())=v["state"].clone();}}}
         }
-        app.stopping.store(true,Ordering::Release);app.jobs.cancel_all();app.chat.cancel_all();app.live.stop();app.llm.shutdown();app.shutdown.notify_waiters();
+        service::shutdown(&app);
     });}
-    let closing=app.clone();tokio::spawn(async move{let _=tokio::signal::ctrl_c().await;closing.stopping.store(true,Ordering::Release);closing.jobs.cancel_all();closing.chat.cancel_all();closing.live.stop();closing.llm.shutdown();closing.shutdown.notify_waiters();});
+    let closing=app.clone();tokio::spawn(async move{let _=tokio::signal::ctrl_c().await;service::shutdown(&closing);});
     println!("{}",json!({"type":"ready","port":port,"pid":std::process::id(),"backend":"rust"}));let _=std::io::stdout().flush();
     if let Some(url)=browser_url{open_browser(&url)?;}
     let shutdown = app.clone();
@@ -210,16 +148,16 @@ fn router(state:Server)->Router{
         .route("/api/v1/jobs",post(create_job)).route("/api/v1/jobs/{id}",get(get_job)).route("/api/v1/jobs/{id}/cancel",post(cancel_job))
         .route("/api/v1/explain",post(explain)).route("/api/v1/english",post(english))
         .route("/api/v1/chat/contexts",get(|State(s):State<Server>|async move{Json(s.app.chat.list())}))
-        .route("/api/v1/chat/contexts/{id}",get(|State(s):State<Server>,Path(id):Path<String>|async move{match s.app.chat.get(&id){Ok(c)=>Json(c.view()).into_response(),Err(e)=>ApiError(StatusCode::NOT_FOUND,e).into_response()}}))
+        .route("/api/v1/chat/contexts/{id}",get(|State(s):State<Server>,Path(id):Path<String>|async move{match service::chat_view(&s.app,&id){Ok(v)=>Json(v).into_response(),Err(e)=>ApiError::from(e).into_response()}}))
         .route("/api/v1/chat/contexts/{id}/events",get(chat_events))
         .route("/api/v1/chat/context",post(chat_context)).route("/api/v1/chat",post(chat_send)).route("/api/v1/chat/reset",post(chat_reset))
         .route("/api/v1/live/status",get(|State(s):State<Server>|async move{Json(s.app.live.status())}))
-        .route("/api/v1/live/adapters",get(|State(s):State<Server>|async move{match s.app.live.adapters(){Ok(v)=>Json(v).into_response(),Err(e)=>ApiError(StatusCode::SERVICE_UNAVAILABLE,e).into_response()}}))
+        .route("/api/v1/live/adapters",get(|State(s):State<Server>|async move{match service::live_adapters(&s.app){Ok(v)=>Json(v).into_response(),Err(e)=>ApiError::from(e).into_response()}}))
         .route("/api/v1/live/start",post(live_start)).route("/api/v1/live/stop",post(|State(s):State<Server>|async move{Json(s.app.live.stop())}))
         .route("/api/v1/live/english",post(live_english))
         .route("/api/v1/window",get(|State(s):State<Server>|async move{Json(s.app.window.lock().unwrap_or_else(|e|e.into_inner()).clone())}))
         .route("/api/v1/window/{action}",post(window_action))
-        .route("/api/v1/settings",get(|State(s):State<Server>|async move{Json(json!({"application":"NetSec","version":env!("CARGO_PKG_VERSION"),"backend":"Rust","python_inference":false,"offline":true,"cpu_only":true,"retained_jobs":16,"max_rows":500,"max_csv_bytes":10485760,"language":s.app.llm.status(&s.app.root),"models":s.app.catalog.summaries().len(),"data_retention":"Session memory only; export is explicit","test_loaded":false}))}));
+        .route("/api/v1/settings",get(|State(s):State<Server>|async move{Json(service::settings(&s.app))}));
     for route in ["/","/models","/samples","/csv","/live","/chat","/settings","/help"]{router=router.route(route,get(page));}
     router.fallback(not_found).layer(DefaultBodyLimit::max(12*1024*1024)).layer(middleware::from_fn_with_state(state.clone(),protect)).with_state(state)
 }

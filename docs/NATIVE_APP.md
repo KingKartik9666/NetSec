@@ -116,6 +116,33 @@ Run `cargo test --workspace` inside `rust/netsec`. Runtime checks never train,
 load locked held-out tests or start packet capture. Synthetic browser race tests
 are state regression evidence, not detector accuracy evidence.
 
+## Native window (egui, in progress since 15 December 2026)
+
+The fully native Windows app lives in `rust/netsec/crates/desktop` (binary `NetSec.exe`, eframe/egui 0.38 on wgpu).
+It hosts `netsec-runtime` in-process through `crates/runtime/src/service.rs`; there is no web view, Node or loopback
+HTTP in this path. Electron and React stay in the tree until the native release is published (owner decision).
+
+```powershell
+. .\.tools\msvc-env.ps1            # local VS Build Tools; sets $cargo
+cd rust\netsec
+& $cargo test -p netsec-desktop    # unit tests
+& $cargo test -p netsec-desktop e2e -- --ignored --test-threads 1   # whole-window run; needs the local dev runtime
+& $cargo build -p netsec-desktop --release
+```
+
+Debug builds only: `NETSEC_DEV_SHOTS=<dir>` (with `NETSEC_DEV_SHOTS_ONLY=<name>`) saves screenshots of every screen;
+`NETSEC_DEV_SLOWMO=<factor>` slows the app clock; `NETSEC_DEV_FRAMETIMES=<file.csv>` logs frame times and, with
+`NETSEC_DEV_PERF=1`, a scripted pass over every page; `NETSEC_DATA_DIR` and `NETSEC_INSTANCE` keep test runs apart.
+
+Boot pacing: the boot checklist lasts at least 2 s, and each step shows as active for at least 280 ms (slow steps are
+never padded). The ring eases between steps, and the orbit repaints at the display's refresh rate. When the runtime
+is ready, the ring finishes and the boot column fades away. The workspace then enters gently: 150 ms hidden, so its
+heavy first frame is unseen, then a 1.2 s fade and rise, header included.
+
+CI (`.github/workflows/ci.yml` in the delivery checkout) builds the desktop crate and runs every test that does not
+need local-only artifacts. `release.yml` builds `NetSec.exe` as a workflow artifact only: it publishes no GitHub
+release and builds no installer.
+
 ## Ownership and packaging
 
 Electron generates an ephemeral 256-bit token and bootstraps an HttpOnly,

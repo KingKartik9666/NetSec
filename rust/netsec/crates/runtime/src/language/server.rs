@@ -74,6 +74,12 @@ impl LlamaServer {
     /// `language::status` plus the background hash result; a failed pass is an integrity error, never a silent fallback.
     pub fn status(&self,root:&Path)->Value{
         let mut status=super::status(root,self.device());
+        // A missing GGUF is an uninstalled language pack (offered on the loading screen), not an integrity failure.
+        if super::installed(root).and_then(|m|m.path(root)).is_ok_and(|p|!p.exists()){
+            status["integrity"]=json!("not_installed");status["status"]=json!("unavailable");
+            status["reason"]=json!("The language pack is not installed. Restart NetSec to download it; model results and XAI evidence remain available.");
+            return status;
+        }
         match &*lock(&self.inner.integrity){
             Integrity::Pending=>status["integrity"]=json!("verifying"),
             Integrity::Ready(_)=>status["integrity"]=json!("verified"),
@@ -446,6 +452,15 @@ fn closure(root:&Path,folder:&str,sealed:&BTreeMap<String,String>,release:bool)-
     }
     fn scratch()->PathBuf{let mut r=[0u8;8];getrandom::fill(&mut r).unwrap();let p=std::env::temp_dir().join(format!("netsec-pins-{}",r.iter().map(|v|format!("{v:02x}")).collect::<String>()));std::fs::create_dir_all(&p).unwrap();p}
     fn put(root:&Path,relative:&str,bytes:&[u8])->String{let p=root.join(relative);std::fs::create_dir_all(p.parent().unwrap()).unwrap();std::fs::write(&p,bytes).unwrap();hash_file(&p).unwrap()}
+    #[test]fn missing_language_pack_is_not_installed_not_an_integrity_failure(){
+        let root=scratch();std::fs::create_dir_all(root.join("artifacts/llm")).unwrap();
+        std::fs::write(root.join("artifacts/llm/model.json"),json!({"name":"m","file":"m.gguf","sha256":"0".repeat(64),"prompt_template":"{system}{user}"}).to_string()).unwrap();
+        let server=LlamaServer::new(root.clone());assert!(!server.wait_verified(Duration::from_secs(5)),"no model, no verified pass");
+        let status=server.status(&root);assert_eq!(status["status"],"unavailable");assert_eq!(status["integrity"],"not_installed");
+        assert!(status["reason"].as_str().unwrap().contains("language pack is not installed"),"{status}");
+        put(&root,"artifacts/llm/m.gguf",b"damaged");let status=server.status(&root);assert_eq!(status["integrity"],"failed","a present but unverified file is still an integrity failure");
+        server.shutdown();std::fs::remove_dir_all(&root).unwrap();
+    }
     #[test]fn background_pass_checks_every_pin(){
         let root=scratch();let gpu="artifacts/rust_migration/phase1/llm/native-b11564-cuda";let cpu="artifacts/rust_migration/phase1/llm/native-b11564";
         let gguf=put(&root,"artifacts/llm/m.gguf",b"gguf");

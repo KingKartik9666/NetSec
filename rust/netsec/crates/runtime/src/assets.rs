@@ -1,13 +1,17 @@
 //! A package is admitted before serving UI or executing native libraries.
-//! "background" entries (the GGUF and CUDA runtime) are size-checked here and hashed by the language server's
-//! background pass before any of them is executed, so startup never blocks on gigabytes of hashing.
+//! "background" entries (the GGUF and CUDA runtime) are hashed by the language server's background pass before
+//! any of them is executed, so startup never blocks on gigabytes of hashing. CUDA files are size-checked here;
+//! the GGUF language pack is optional (downloaded on first launch) and is not checked here at all.
 use crate::application::{hash_file,read_json};
 use std::path::{Path,Component};
 pub(crate) const CUDA:&str="artifacts/rust_migration/phase1/llm/native-b11564-cuda";
 /// Only `artifacts/llm/<name>.gguf` and direct children of the CUDA runtime folder may defer hashing.
 pub(crate) fn background_path(relative:&Path)->bool{
-    let parent=relative.parent().unwrap_or(Path::new(""));
-    (parent==Path::new("artifacts/llm")&&relative.extension().is_some_and(|e|e=="gguf"))||parent==Path::new(CUDA)
+    language_pack(relative)||relative.parent()==Some(Path::new(CUDA))
+}
+/// The downloadable language pack: `artifacts/llm/<name>.gguf`.
+pub(crate) fn language_pack(relative:&Path)->bool{
+    relative.parent()==Some(Path::new("artifacts/llm"))&&relative.extension().is_some_and(|e|e=="gguf")
 }
 pub fn verify(root:&Path)->Result<(),String>{
     let manifest=read_json(&root.join("runtime_assets.json"),1024*1024)
@@ -19,10 +23,13 @@ pub fn verify(root:&Path)->Result<(),String>{
         if entry["verification"]=="model_load"{continue;}
         let relative=Path::new(entry["path"].as_str().ok_or("Runtime asset path missing")?);
         if relative.components().any(|c|!matches!(c,Component::Normal(_))){return Err("Runtime asset escapes package".into());}
+        if entry["verification"]=="background"&&!background_path(relative){return Err(format!("Background verification is only allowed for the language model and CUDA runtime: {}",relative.display()));}
+        // The language pack (GGUF) is an optional download: the app starts without it, or with a damaged copy,
+        // and the language server's background pass reports it as not installed or failed. Nothing executes it.
+        if entry["verification"]=="background"&&language_pack(relative){continue;}
         let path=root.join(relative).canonicalize().map_err(|e|format!("Missing runtime asset {}: {e}",relative.display()))?;
         if !path.starts_with(root){return Err("Runtime asset resolves outside package".into());}
         if entry["verification"]=="background"{
-            if !background_path(relative){return Err(format!("Background verification is only allowed for the language model and CUDA runtime: {}",relative.display()));}
             if std::fs::metadata(&path).map_err(|e|e.to_string())?.len()!=entry["bytes"].as_u64().ok_or("Runtime asset size missing")?{return Err(format!("Runtime resource size differs from its sealed package: {}",relative.display()));}
             continue;
         }
@@ -46,11 +53,14 @@ pub fn verify(root:&Path)->Result<(),String>{
         let wrong="0".repeat(64);
         let root=package(&[("bin/a.txt",b"startup",None,"startup"),(GGUF,b"weights",Some(&wrong),"background"),(CUDA,b"cuda",Some(&wrong),"background")]);
         assert_eq!(verify(&root),Ok(()),"a background entry is checked for size, not hashed, at startup");
-        let mut manifest=read_json(&root.join("runtime_assets.json"),1024*1024).unwrap();manifest["files"][1]["bytes"]=json!(8);std::fs::write(root.join("runtime_assets.json"),manifest.to_string()).unwrap();
-        assert!(verify(&root).is_err_and(|e|e.contains("m.gguf")),"a background entry whose size differs is rejected");
-        std::fs::remove_file(root.join(GGUF)).unwrap();assert!(verify(&root).is_err_and(|e|e.contains("m.gguf")),"a missing background entry is rejected");
-        std::fs::write(root.join("bin/a.txt"),b"changed").unwrap();std::fs::write(root.join(GGUF),b"weights").unwrap();
-        manifest["files"][1]["bytes"]=json!(7);std::fs::write(root.join("runtime_assets.json"),manifest.to_string()).unwrap();assert!(verify(&root).is_err_and(|e|e.contains("a.txt")),"startup entries are still hashed");
+        let mut manifest=read_json(&root.join("runtime_assets.json"),1024*1024).unwrap();manifest["files"][2]["bytes"]=json!(9);std::fs::write(root.join("runtime_assets.json"),manifest.to_string()).unwrap();
+        assert!(verify(&root).is_err_and(|e|e.contains("ggml-cuda.dll")),"a CUDA entry whose size differs is rejected");
+        std::fs::remove_file(root.join(CUDA)).unwrap();assert!(verify(&root).is_err_and(|e|e.contains("ggml-cuda.dll")),"a missing CUDA entry is rejected");
+        std::fs::write(root.join(CUDA),b"cuda").unwrap();manifest["files"][2]["bytes"]=json!(4);
+        manifest["files"][1]["bytes"]=json!(8);std::fs::write(root.join("runtime_assets.json"),manifest.to_string()).unwrap();
+        assert_eq!(verify(&root),Ok(()),"a damaged language pack does not stop startup; the language server reports it");
+        std::fs::remove_file(root.join(GGUF)).unwrap();assert_eq!(verify(&root),Ok(()),"a missing language pack does not stop startup");
+        std::fs::write(root.join("bin/a.txt"),b"changed").unwrap();assert!(verify(&root).is_err_and(|e|e.contains("a.txt")),"startup entries are still hashed");
         std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]fn verify_rejects_background_outside_llm_paths(){
