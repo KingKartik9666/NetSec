@@ -72,7 +72,7 @@ impl Palette{
         wc_min:hex(0x6fd6ca),wc_max:hex(0xa3a9ff),wc_close_a:hex(0xff7d93),wc_close_b:hex(0xc84a8a),
         orb_iris:rgba(0x5c66f0,0.24),orb_teal:rgba(0x28aaa0,0.13),orb_violet:rgba(0x965ae6,0.16),dot:rgba(0xc8cee8,0.11),dot_hot:rgba(0x9ea5ff,0.90),
         field:rgba(0xffffff,0.035),popup:rgba(0x141720,0.97)};
-    /// The Modern look (see-through window): the page is a tint over the Acrylic-blurred desktop, which may be anything
+    /// The Modern look (see-through window): the page is a tint over the desktop behind the window, which may be anything
     /// from pure white to pure black. Text colours are strengthened until every one keeps the 4.5:1 rule over the worst
     /// case (white behind the dark theme, black behind the light one; `contrast_ok_over_any_desktop`). The aurora is
     /// kept at 60 % and the dot field is dropped; the glass keeps its alpha.
@@ -80,16 +80,23 @@ impl Palette{
         positive:hex(0x234d34),negative:hex(0x723022),warning:hex(0x5e3d0c),
         orb_iris:rgba(0x5c66f0,0.18),orb_teal:rgba(0x3cbeaf,0.13),orb_violet:rgba(0xaa78f0,0.13),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
         ..Palette::LIGHT};
-    pub const MODERN_DARK:Palette=Palette{muted:hex(0xb8bcc8),quiet:hex(0xb8bcc7),accent:hex(0xb0b6ff),
-        positive:hex(0x93c7a6),negative:hex(0xf5a998),warning:hex(0xf0b45e),
-        orb_iris:rgba(0x5c66f0,0.14),orb_teal:rgba(0x28aaa0,0.08),orb_violet:rgba(0x965ae6,0.10),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
+    /// Modern dark is titanium grey-black (owner, 16 Dec) instead of Legacy's blue-black: neutral page, surfaces, glass
+    /// and popups, and a faint silver sheen in place of the iris and violet aurora. The iris accent stays.
+    pub const MODERN_DARK:Palette=Palette{bg:hex(0x131416),surface:hex(0x1c1d1f),raised:hex(0x232427),
+        ink:hex(0xebecee),muted:hex(0xc3c5c9),quiet:hex(0xc2c4c8),accent:hex(0xbdc1ff),on_accent:hex(0x131416),
+        positive:hex(0x9fd2b2),negative:hex(0xf9b7a8),warning:hex(0xf5c072),
+        glass:rgba(0x242528,0.42),glass_strong:rgba(0x1f2023,0.58),glass_solid:rgba(0x1b1c1f,0.94),panel:rgba(0x1d1e21,0.44),
+        lens:rgba(0xd4d6d9,0.11),lens_moving:rgba(0xd4d6d9,0.14),nav_busy:rgba(0x1b1c1f,0.78),popup:rgba(0x1b1c1f,0.97),
+        seg_checked:rgba(0xc8cbd0,0.20),
+        rule:hex(0x333436),rule_strong:hex(0x76777a),
+        orb_iris:rgba(0xaeb0b3,0.07),orb_teal:rgba(0x8f9391,0.05),orb_violet:rgba(0x9c9a9f,0.05),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
         ..Palette::DARK};
     pub fn of(dark:bool,modern:bool)->Palette{
         match (dark,modern){(false,false)=>Palette::LIGHT,(true,false)=>Palette::DARK,(false,true)=>Palette::MODERN_LIGHT,(true,true)=>Palette::MODERN_DARK}
     }
 }
 
-/// The Modern page tint's opacity over the Acrylic backdrop (the page colour at this alpha).
+/// The Modern page tint's opacity over the desktop (the page colour at this alpha).
 pub const TINT_DARK:f32=0.80;
 pub const TINT_LIGHT:f32=0.78;
 
@@ -98,7 +105,7 @@ pub const TINT_LIGHT:f32=0.78;
 /// but transitions still run, as in the web build).
 ///
 /// `clear` is how far the page sees through to the desktop: 0 is the Legacy look (an opaque painted page), 1 the Modern
-/// look (a tint over the Acrylic backdrop); it eases between the two when the look changes. The palette is Modern's
+/// look (a tint over the desktop behind the window); it eases between the two when the look changes. The palette is Modern's
 /// from halfway.
 #[derive(Clone,Copy,Debug)]
 pub struct Theme{pub dark:bool,pub p:Palette,pub motion:bool,pub saver:bool,pub clear:f32}
@@ -110,7 +117,7 @@ impl Theme{
     }
     /// Any of the desktop shows through (Modern, or a change of look in progress).
     pub fn see_through(&self)->bool{self.clear>0.0}
-    /// The page colour the backdrop paints: opaque in Legacy, the theme tint over the Acrylic in Modern.
+    /// The page colour the backdrop paints: opaque in Legacy, the theme tint over the desktop in Modern.
     pub fn page(&self)->Color32{page(self.dark,self.clear)}
     /// Ambient motion (orb drift, parallax): only with motion allowed and not on battery.
     pub fn ambient(&self)->bool{self.motion&&!self.saver}
@@ -172,10 +179,13 @@ pub fn install_fonts(ctx:&egui::Context){
 }
 
 /// The page colour at see-through amount `clear` (0 opaque, 1 the Modern tint).
+/// The colour moves from Legacy's page colour to Modern's as the alpha moves to the tint.
 pub fn page(dark:bool,clear:f32)->Color32{
-    let (bg,tint)=if dark{(Palette::DARK.bg,TINT_DARK)}else{(Palette::LIGHT.bg,TINT_LIGHT)};
-    let alpha=1.0-(1.0-tint)*clear.clamp(0.0,1.0);
-    Color32::from_rgba_unmultiplied(bg.r(),bg.g(),bg.b(),(alpha*255.0).round() as u8)
+    let clear=clear.clamp(0.0,1.0);
+    let (from,to,tint)=(Palette::of(dark,false).bg,Palette::of(dark,true).bg,if dark{TINT_DARK}else{TINT_LIGHT});
+    let mix=|a:u8,b:u8|(a as f32+(b as f32-a as f32)*clear).round() as u8;
+    let alpha=1.0-(1.0-tint)*clear;
+    Color32::from_rgba_unmultiplied(mix(from.r(),to.r()),mix(from.g(),to.g()),mix(from.b(),to.b()),(alpha*255.0).round() as u8)
 }
 
 /// Applies the palette (Modern's when `modern`) to both egui themes and selects the saved preference.
@@ -299,7 +309,9 @@ pub fn contrast(a:Color32,b:Color32)->f32{
         for (dark,p,worst) in [(false,Palette::MODERN_LIGHT,Color32::BLACK),(true,Palette::MODERN_DARK,Color32::WHITE)]{
             let on=|base:Color32,layers:&[Color32]|layers.iter().fold(base,|c,l|c.blend(*l));
             let bare=worst.blend(page(dark,1.0));
-            assert_eq!(page(dark,0.0),p.bg,"Legacy's page is the opaque page colour");
+            assert_eq!(page(dark,0.0),Palette::of(dark,false).bg,"Legacy's page is its opaque page colour");
+            let [r,g,b,_]=page(dark,1.0).to_srgba_unmultiplied();
+            assert!([(r,p.bg.r()),(g,p.bg.g()),(b,p.bg.b())].iter().all(|(x,y)|(*x as i32-*y as i32).abs()<=1),"Modern's page is its own page colour, as a tint");
             let orb=bare.blend(p.orb_iris.gamma_multiply(0.5));
             let content=[bare,on(bare,&[p.panel,p.sheen]),on(orb,&[p.panel,p.sheen]),on(bare,&[p.glass]),on(orb,&[p.glass]),
                 on(bare,&[p.glass_strong]),on(bare,&[p.tint]),on(bare,&[p.tint_hover]),on(bare,&[p.panel,p.tint])];
@@ -313,6 +325,20 @@ pub fn contrast(a:Color32,b:Color32)->f32{
                 assert!(contrast(p.ink,bg)>=4.5,"dark {dark}: ink on {bg:?}: {:.2}",contrast(p.ink,bg));
             }
         }
+    }
+    /// Modern's dark theme is titanium grey-black (owner, 16 Dec): its page, surfaces, glass and popups carry no blue
+    /// cast, unlike Legacy's blue-black.
+    #[test]fn modern_dark_is_neutral_titanium(){
+        let p=Palette::MODERN_DARK;
+        for (name,c) in [("bg",p.bg),("surface",p.surface),("raised",p.raised),("glass",p.glass),("glass_strong",p.glass_strong),("glass_solid",p.glass_solid),
+            ("panel",p.panel),("popup",p.popup),("nav_busy",p.nav_busy),("lens",p.lens),("ink",p.ink),("muted",p.muted),("rule",p.rule),
+            ("orb_iris",p.orb_iris),("orb_teal",p.orb_teal),("orb_violet",p.orb_violet)]{
+            // Faint colours are stored premultiplied, so their recovered hue is only as exact as 255 / alpha.
+            let [r,g,b,a]=c.to_srgba_unmultiplied();let slack=6+255/a.max(1) as i32;
+            assert!(b as i32-r as i32<=slack&&(r as i32-g as i32).abs()<=slack&&(g as i32-b as i32).abs()<=slack,"{name} {c:?} is tinted");
+        }
+        let [r,g,b,_]=Palette::DARK.bg.to_srgba_unmultiplied();
+        assert!(b as i32-r as i32>6,"Legacy keeps its blue-black ({r},{g},{b})");
     }
     /// The look eases: the page's alpha moves monotonically from opaque to the tint.
     #[test]fn page_eases_from_opaque_to_the_tint(){

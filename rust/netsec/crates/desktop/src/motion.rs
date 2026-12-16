@@ -87,15 +87,24 @@ pub fn smoothstep(x:f32)->f32{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)}
 pub fn remove_tint(image:&mut egui::ColorImage,tint:Color32){
     let ta=tint.a() as f32/255.0;
     if ta>=1.0{return;}
-    let tint=[tint.r() as f32,tint.g() as f32,tint.b() as f32];
-    for px in image.pixels_mut(){
-        let a=px.a() as f32/255.0;
-        // The content's own alpha, from a = c + (1 - c) × ta.
-        let c=((a-ta)/(1.0-ta)).clamp(0.0,1.0);
-        if c<=0.002{*px=Color32::TRANSPARENT;continue;}
+    // Everything depends on the captured alpha alone, so it is worked out once per alpha level: the content's own
+    // alpha (from a = c + (1 - c) × ta; 0 = bare tint) and the tint each channel carries, (1 - c) × tint.
+    let mut cap=[0u8;256];let mut sub=[[0i16;3];256];
+    for a in 0..256{
+        let c=((a as f32/255.0-ta)/(1.0-ta)).clamp(0.0,1.0);
+        if c<=0.002{continue;}
+        cap[a]=(c*255.0).round() as u8;
         let under=1.0-c;
-        let channel=|v:u8,t:f32|((v as f32-under*t).round().clamp(0.0,c*255.0)) as u8;
-        *px=Color32::from_rgba_premultiplied(channel(px.r(),tint[0]),channel(px.g(),tint[1]),channel(px.b(),tint[2]),(c*255.0).round() as u8);
+        sub[a]=[tint.r(),tint.g(),tint.b()].map(|t|(under*t as f32).round() as i16);
+    }
+    // About 1.4 million pixels at the start of every page change: whole-number arithmetic and two table reads each.
+    for px in image.pixels_mut(){
+        let [r,g,b,a]=px.to_array();
+        let (c,s)=(cap[a as usize],&sub[a as usize]);
+        *px=if c==0{Color32::TRANSPARENT}else{
+            let channel=|v:u8,s:i16|(v as i16-s).clamp(0,c as i16) as u8;
+            Color32::from_rgba_premultiplied(channel(r,s[0]),channel(g,s[1]),channel(b,s[2]),c)
+        };
     }
 }
 
@@ -535,6 +544,24 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
         for (x,y) in [(back.r(),glass.r()),(back.g(),glass.g()),(back.b(),glass.b())]{assert!((x as i32-y as i32).abs()<=2,"{back:?} vs {glass:?}");}
         // Painting the recovered pixel over the tint again gives the capture back.
         assert!(tint.blend(back).to_array().iter().zip(captured[2].to_array()).all(|(a,b)|(*a as i32-b as i32).abs()<=2));
+    }
+    /// The fast table-driven removal agrees with the exact formula, within one level, at every alpha.
+    #[test]fn remove_tint_matches_the_exact_formula(){
+        for tint in [Color32::from_rgba_unmultiplied(10,12,17,204),Color32::from_rgba_unmultiplied(236,238,244,199)]{
+            let ta=tint.a() as f32/255.0;
+            let mut captured=Vec::new();
+            for a in 0..=255u8{for v in [0u8,37,128,201,255]{let v=v.min(a);captured.push(Color32::from_rgba_premultiplied(v,v/2,a,a));}}
+            let mut image=egui::ColorImage::new([captured.len(),1],captured.clone());
+            remove_tint(&mut image,tint);
+            for (got,px) in image.pixels().iter().zip(&captured){
+                let a=px.a() as f32/255.0;
+                let c=((a-ta)/(1.0-ta)).clamp(0.0,1.0);
+                if c<=0.002{assert_eq!(*got,Color32::TRANSPARENT,"{px:?}");continue;}
+                let exact=|v:u8,t:u8|(v as f32-(1.0-c)*t as f32).round().clamp(0.0,c*255.0);
+                let want=[exact(px.r(),tint.r()),exact(px.g(),tint.g()),exact(px.b(),tint.b()),(c*255.0).round()];
+                for (g,w) in got.to_array().iter().zip(want){assert!((*g as f32-w).abs()<=1.0,"{px:?} -> {got:?}, want {want:?}");}
+            }
+        }
     }
     #[test]fn smoothstep_is_flat_at_both_ends(){
         assert_eq!((smoothstep(-1.0),smoothstep(0.0),smoothstep(1.0),smoothstep(2.0)),(0.0,0.0,1.0,1.0));

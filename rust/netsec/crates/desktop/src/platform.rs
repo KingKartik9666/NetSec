@@ -1,5 +1,5 @@
 //! Small Windows integrations: single instance, battery and animation settings, approved external links, and the
-//! window backdrop (rounded frame, Acrylic for the Modern look, and what Modern needs to be available).
+//! window frame (rounded corners, a transparent surface for the Modern look, and what Modern needs to be available).
 
 /// Only these pages may open in the default browser.
 pub const EXTERNAL:[&str;2]=["https://github.com/","https://npcap.com/"];
@@ -94,17 +94,15 @@ fn hwnd_of(handle:&impl raw_window_handle::HasWindowHandle)->Option<windows_sys:
 }
 
 /// The frameless window keeps Windows 11 rounded corners and the system drop shadow, and its border follows the
-/// theme. `see_through` (the Modern look) puts the Acrylic system backdrop behind the whole window. The frame is
-/// extended with large positive margins: margins of -1 would make Windows draw its own caption buttons over ours.
-/// Best effort: older Windows versions ignore the attributes.
+/// theme. No system backdrop (owner, 16 Dec: no Windows Acrylic): the Modern look's see-through and blur are the app's
+/// own. Best effort: older Windows versions ignore the attributes.
 #[cfg(windows)]
-pub fn style_window(handle:&impl raw_window_handle::HasWindowHandle,dark:bool,see_through:bool){
+pub fn style_window(handle:&impl raw_window_handle::HasWindowHandle,dark:bool){
     use windows_sys::Win32::{Graphics::Dwm::{DwmExtendFrameIntoClientArea,DwmSetWindowAttribute,DWMWA_SYSTEMBACKDROP_TYPE,DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE,DWMWCP_ROUND,DWMSBT_NONE,DWMSBT_TRANSIENTWINDOW},UI::Controls::MARGINS};
+        DWMWA_WINDOW_CORNER_PREFERENCE,DWMWCP_ROUND,DWMSBT_NONE},UI::Controls::MARGINS};
     let Some(hwnd)=hwnd_of(handle) else{return};
     let corner=DWMWCP_ROUND;let dark=i32::from(dark);
-    let (margins,backdrop)=if see_through{(MARGINS{cxLeftWidth:0,cxRightWidth:0,cyTopHeight:0,cyBottomHeight:10_000},DWMSBT_TRANSIENTWINDOW)}
-        else{(MARGINS{cxLeftWidth:0,cxRightWidth:0,cyTopHeight:1,cyBottomHeight:0},DWMSBT_NONE)};
+    let (margins,backdrop)=(MARGINS{cxLeftWidth:0,cxRightWidth:0,cyTopHeight:1,cyBottomHeight:0},DWMSBT_NONE);
     // SAFETY: hwnd is this process's live top-level window; each attribute pointer and size describe a local i32/MARGINS.
     unsafe{
         DwmSetWindowAttribute(hwnd,DWMWA_WINDOW_CORNER_PREFERENCE as u32,(&corner as *const i32).cast(),4);
@@ -114,7 +112,7 @@ pub fn style_window(handle:&impl raw_window_handle::HasWindowHandle,dark:bool,se
     }
 }
 #[cfg(not(windows))]
-pub fn style_window(_handle:&impl raw_window_handle::HasWindowHandle,_dark:bool,_see_through:bool){}
+pub fn style_window(_handle:&impl raw_window_handle::HasWindowHandle,_dark:bool){}
 
 /// Makes the window's own GDI surface transparent, once, before the first see-through frame. winit keeps that surface
 /// under the DirectComposition swap chain and it starts opaque white; with the blur-behind winit enables for a

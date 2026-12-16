@@ -38,7 +38,7 @@ impl Backdrop{
         if drifting{self.clock+=dt;ctx.request_repaint_after(std::time::Duration::from_millis(33));}
         let painter=ctx.layer_painter(LayerId::background());
         let screen=ctx.content_rect();
-        // Legacy: the opaque page; Modern: the tint over the Acrylic-blurred desktop.
+        // Legacy: the opaque page; Modern: the tint over the desktop behind the window.
         painter.rect_filled(screen,0.0,t.page());
         let (w,h)=(screen.width(),screen.height());let (vw,vh,vmax)=(w/100.0,h/100.0,w.max(h)/100.0);
         // (rest centre, radius, colour, drift translate, drift scale, period)
@@ -65,8 +65,11 @@ impl Backdrop{
         let feather=1.0/ctx.pixels_per_point();
         let screen=ctx.content_rect();
         let glass:Vec<(Rect,bool)>=glass::take(ctx).into_iter().map(|(r,p)|(r.expand(1.0),p)).collect();
-        // The see-through look has no dot field (the desktop shows there instead).
-        if t.see_through(){self.dots=None;self.pointer=None;self.power=0.0;return;}
+        // The see-through look has no dot field (the desktop shows there instead): switching looks fades it out over the
+        // first half of the ease, and back in over the last half of the return.
+        let fade=(1.0-2.0*t.clear).clamp(0.0,1.0);
+        if fade<=0.0{self.dots=None;self.pointer=None;self.power=0.0;return;}
+        let (dot,hot)=(t.p.dot.gamma_multiply(fade),t.p.dot_hot.gamma_multiply(fade));
         // Pointer smoothing and hover power.
         let (target,dt)=ctx.input(|i|(i.pointer.latest_pos().filter(|p|screen.contains(*p)&&i.viewport().focused.unwrap_or(true)),i.stable_dt.min(0.05)));
         let (rate_pos,rate_up,rate_down)=if t.motion{(14.0,7.0,3.2)}else{(1e6,1e6,1e6)};
@@ -82,7 +85,7 @@ impl Backdrop{
         if !settled{ctx.request_repaint();}
         let pointer=self.pointer.filter(|_|self.power>0.0);
         // Nothing the field depends on moved (the orbs drift, a button animates): the last frame's mesh still holds.
-        let key=DotKey{screen,feather,drift:frame.drift,dot:t.p.dot,hot:t.p.dot_hot,glass,pointer,power:self.power};
+        let key=DotKey{screen,feather,drift:frame.drift,dot,hot,glass,pointer,power:self.power};
         if self.dots.as_ref().is_some_and(|(k,_)|*k==key){
             if let Some((_,shape))=&self.dots{painter.set(frame.dots,shape.clone());}
             return;
@@ -99,13 +102,13 @@ impl Backdrop{
                 let f=pointer.map_or(0.0,|p|{let d=1.0-(p-c).length()/REACH;if d>0.0{d*d*(3.0-2.0*d)*self.power}else{0.0}});
                 let under=glass.iter().find(|(r,_)|r.contains(c));
                 if let Some((_,panel))=under{
-                    if *panel&&f>0.01{glow.push((c,motion::mix(t.p.dot,t.p.dot_hot,f),f));}
+                    if *panel&&f>0.01{glow.push((c,motion::mix(dot,hot,f),f));}
                     continue;
                 }
                 // Fade toward the edges (web mask: full inside 55 %, down to 35 % at the rim).
                 let rho=(((c.x-screen.left()-0.5*w)/(1.2*w)).powi(2)+((c.y-screen.top()-0.4*h)/h).powi(2)).sqrt();
                 let m=if rho<=0.55{1.0}else if rho>=1.0{0.35}else{1.0-0.65*(rho-0.55)/0.45};
-                let (r,color)=if f>0.01{(BASE_R+(PEAK_R-BASE_R)*f,motion::mix(t.p.dot,t.p.dot_hot,f))}else{(BASE_R,t.p.dot)};
+                let (r,color)=if f>0.01{(BASE_R+(PEAK_R-BASE_R)*f,motion::mix(dot,hot,f))}else{(BASE_R,dot)};
                 disc(&mut mesh,c,r,color.gamma_multiply(m),feather);
             }
         }
@@ -196,6 +199,21 @@ fn disc(mesh:&mut Mesh,c:Pos2,r:f32,color:Color32,feather:f32){
         assert_eq!(a.vertices.len(),c.vertices.len());
         let d=run(0.3,40.0);
         assert!(!std::sync::Arc::ptr_eq(&c,&d),"a scrolled field must move");
+    }
+    /// Switching looks fades the dot field over the first half of the ease (Modern has none) instead of cutting it.
+    #[test]fn dots_fade_out_as_the_window_turns_see_through(){
+        let ctx=egui::Context::default();
+        let mut peak=|clear:f32|->u8{
+            let t=Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear};
+            let mut b=Backdrop::default();
+            let raw=egui::RawInput{time:Some(0.0),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(800.0,600.0))),..Default::default()};
+            ctx.run_ui(raw,|ui|{let f=b.begin(ui.ctx(),&t,false,0.0);b.end(ui.ctx(),&t,f);}).drop_without_applying_deltas();
+            match &b.dots{Some((_,Shape::Vec(v)))=>match v.last(){Some(Shape::Mesh(m))=>m.vertices.iter().map(|v|v.color.a()).max().unwrap_or(0),_=>panic!("the dot mesh")},_=>0}
+        };
+        let (none,quarter,half)=(peak(0.0),peak(0.25),peak(0.5));
+        assert!(none>0,"Legacy shows dots");
+        assert!(quarter>0&&quarter<none,"a quarter of the way the dots are fainter: {quarter} vs {none}");
+        assert_eq!(half,0,"half way the dots are gone");
     }
     #[test]fn dots_keep_their_ink_between_pixels(){
         // A drifting dot must not twinkle: its ink stays within 8 % wherever it falls between pixels, and close to

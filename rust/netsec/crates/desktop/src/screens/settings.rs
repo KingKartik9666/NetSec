@@ -74,7 +74,7 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
                     *cx.theme_preference=choice;
                 }
                 ui.add_space(24.0);
-                intro(ui,&t,"Modern lets the desktop show through the window, blurred. Legacy paints a solid background.");
+                intro(ui,&t,"Modern lets the desktop show through the window. Legacy paints a solid background.");
                 ui.add_space(14.0);
                 // Unavailable here: the saved choice is kept (and applies again once Windows allows it), and the
                 // control shows the look that is actually drawn.

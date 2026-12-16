@@ -77,15 +77,18 @@ pub struct NetSecApp{
     exit:Exit,allow_close:Arc<AtomicBool>,power_saver:bool,power_checked:Instant,motion:bool,started:Instant,
     nav:chrome::Nav,scroll_y:f32,wheel:motion::WheelGlide,wheel_to:Option<f32>,header_bottom:f32,backdrop:backdrop::Backdrop,
     pending_page:Option<PendingPage>,outgoing:Option<Outgoing>,entered:f64,dir:f32,to_top:bool,
+    /// Modern look: this frame's page-change haze, applied by fading the outgoing page (a sheet of the tint would hide
+    /// the desktop as well).
+    veil:f32,
     pending_theme:Option<PendingTheme>,wave:Option<Wave>,restyle:bool,
     /// The boot ring's shown progress (eased toward the real value), when the boot column began to leave, whether the
     /// workspace has taken over, and whether its entrance is the first (gentler) one.
     ring:f32,outro:Option<f64>,arrived:bool,first_entry:bool,
     /// The saved look, whether the renderer can show a see-through window (DirectX 12 composition), why Modern is
     /// unavailable (rechecked every 2 s while focused), the Windows build, the see-through amount shown (0 Legacy, 1
-    /// Modern; eases on a change), whether the Acrylic backdrop is on, and which palette egui's styles carry.
+    /// Modern; eases on a change), and which palette egui's styles carry.
     look:prefs::Look,composited:bool,build:u32,blocker:Option<&'static str>,blocker_checked:f64,clear:f32,clear_last:Option<f64>,
-    backdrop_on:bool,styled_modern:bool,
+    styled_modern:bool,
     #[cfg(debug_assertions)]shots:Option<crate::devshots::DevShots>,
     /// Debug builds: the frame-time log (`NETSEC_DEV_FRAMETIMES`) and the scripted performance run (`NETSEC_DEV_PERF`).
     #[cfg(debug_assertions)]frames:Option<crate::devshots::FrameLog>,
@@ -116,12 +119,12 @@ impl NetSecApp{
             nav:Default::default(),scroll_y:0.0,wheel:Default::default(),wheel_to:None,header_bottom:chrome::TITLE_BAR+chrome::HEADER,backdrop:Default::default(),
             pending_page:None,outgoing:None,entered:f64::NEG_INFINITY,dir:1.0,to_top:false,pending_theme:None,wave:None,restyle:false,
             ring:0.0,outro:None,arrived:false,first_entry:false,
-            look,composited,build,blocker,blocker_checked:0.0,clear:if modern{1.0}else{0.0},clear_last:None,backdrop_on:modern,styled_modern:modern,
+            look,composited,build,blocker,blocker_checked:0.0,clear:if modern{1.0}else{0.0},clear_last:None,styled_modern:modern,veil:0.0,
             #[cfg(debug_assertions)]shots:crate::devshots::DevShots::from_env(),
             #[cfg(debug_assertions)]frames:crate::devshots::FrameLog::from_env(),
             #[cfg(debug_assertions)]perf:crate::devshots::Perf::from_env()};
         if composited{platform::clear_window_surface(cc);}
-        platform::style_window(cc,theme::resolves_dark(&ctx,preference),modern);
+        platform::style_window(cc,theme::resolves_dark(&ctx,preference));
         app.start_boot(&ctx);
         app
     }
@@ -241,7 +244,7 @@ impl NetSecApp{
         if p>=1.0{self.outgoing=None;return egui::Shape::Noop;}
         ctx.request_repaint();
         let ease=motion::ease_in;
-        let opacity=motion::kf(p,&[(0.0,1.0),(1.0,0.0)],ease);
+        let opacity=motion::kf(p,&[(0.0,1.0),(1.0,0.0)],ease)*(1.0-self.veil);
         let blur=motion::kf(p,&[(0.0,0.0),(0.45,6.0),(1.0,18.0)],ease);
         let x=motion::kf(p,&[(0.0,0.0),(0.45,-16.0),(1.0,-52.0)],ease)*out.dir;
         let scale=egui::vec2(motion::kf(p,&[(0.0,1.0),(0.45,1.012),(1.0,0.985)],ease),motion::kf(p,&[(0.0,1.0),(0.45,1.0),(1.0,0.992)],ease));
@@ -298,7 +301,7 @@ impl NetSecApp{
     fn theme(&self,ctx:&egui::Context)->Theme{Theme::of(ctx,self.motion,self.power_saver,motion::smoothstep(self.clear))}
 
     /// Keeps the look current: rechecks what Windows allows, eases the see-through amount toward the chosen look,
-    /// swaps egui's palette at the halfway point and turns the Acrylic backdrop on (at once) or off (once opaque).
+    /// and swaps egui's palette at the halfway point.
     fn update_look(&mut self,ctx:&egui::Context){
         let now=ctx.input(|i|i.time);
         let focused=ctx.input(|i|i.viewport().focused.unwrap_or(true));
@@ -311,8 +314,6 @@ impl NetSecApp{
         }
         let modern=self.clear>=0.5;
         if modern!=self.styled_modern{self.styled_modern=modern;theme::apply(ctx,self.preference,modern);}
-        let backdrop=target>0.0||self.clear>0.0;
-        if backdrop!=self.backdrop_on{self.backdrop_on=backdrop;self.restyle=true;}
     }
 
     fn refresh_catalog(&mut self,ctx:&egui::Context){
@@ -392,7 +393,7 @@ impl eframe::App for NetSecApp{
         self.advance_theme(&ctx);
         self.advance_page(&ctx);
         self.update_look(&ctx);
-        if std::mem::take(&mut self.restyle){platform::style_window(frame,ctx.theme()==egui::Theme::Dark,self.backdrop_on);}
+        if std::mem::take(&mut self.restyle){platform::style_window(frame,ctx.theme()==egui::Theme::Dark);}
         if self.power_checked.elapsed()>Duration::from_secs(20){self.power_saver=platform::on_battery();self.motion=platform::animations_enabled();self.power_checked=Instant::now();}
         if self.bridge.is_none(){
             if let Some(app)=self.boot.as_ref().and_then(Boot::take_ready){
@@ -409,7 +410,7 @@ impl eframe::App for NetSecApp{
         // The workspace takes over once the boot column has left (see `ARRIVE_*`).
         let ready=booted&&{let t=self.theme(&ctx);self.arrive(&ctx,&t)};
         #[allow(unused_mut)]let mut forced:Option<(Snapshot,bool)>=None;
-        #[cfg(debug_assertions)]if ready{forced=self.stage_scene(&ctx);self.drive_perf(&ctx);}
+        #[cfg(debug_assertions)]if ready{forced=self.stage_scene(&ctx);self.drive_perf(&ctx);self.dev_look_flip(&ctx);}
         let t=self.theme(&ctx);
         let home=ready&&forced.is_none()&&self.page==Page::Home;
         let backdrop=self.backdrop.begin(&ctx,&t,home,self.scroll_y);
@@ -469,6 +470,24 @@ impl NetSecApp{
                 self.request_theme(ctx,next,origin,&t);
             }
         }
+    }
+
+    /// `NETSEC_DEV_LOOK_FLIP=<s>[,<s>...]` toggles Modern and Legacy at each listed time (app-clock seconds after the
+    /// workspace is first ready), as the Settings control would, so real-window captures can catch the ease both ways.
+    fn dev_look_flip(&mut self,ctx:&egui::Context){
+        static AT:std::sync::OnceLock<Vec<f64>>=std::sync::OnceLock::new();
+        static STATE:std::sync::Mutex<(Option<f64>,usize)>=std::sync::Mutex::new((None,0));
+        let at=AT.get_or_init(||std::env::var("NETSEC_DEV_LOOK_FLIP").map(|v|v.split(',').filter_map(|s|s.trim().parse().ok()).collect()).unwrap_or_default());
+        let now=ctx.input(|i|i.time);
+        let mut state=STATE.lock().expect("look flip");
+        let start=*state.0.get_or_insert(now);
+        let Some(&next)=at.get(state.1) else{return};
+        if now-start>=next{
+            state.1+=1;
+            self.look=match self.look{prefs::Look::Modern=>prefs::Look::Legacy,prefs::Look::Legacy=>prefs::Look::Modern};
+            eprintln!("look flip {} -> {:?}",state.1,self.look);
+        }
+        ctx.request_repaint();
     }
 
     /// Puts the window into the state the current screenshot scene needs; returns a forced pack panel.
@@ -596,8 +615,11 @@ impl NetSecApp{
             }else{self.wheel.stop();self.wheel_to=None;}
             motion::set_scroll(&ctx,motion::Scroll{offset:self.scroll_y,max,viewport:output.inner_rect.intersect(page_clip)});
         });
-        // The haze standing in for the incoming page's blur.
-        if haze>0.05{ctx.layer_painter(LayerId::background()).rect_filled(page_clip,0.0,t.page().gamma_multiply((0.85*haze/22.0).min(0.85)));}
+        // The haze standing in for the incoming page's blur: a sheet of the page colour over what lies behind the new
+        // page. In the Modern look that sheet would also hide the desktop, so the outgoing page fades by as much instead.
+        let veil=if haze>0.05{(0.85*haze/22.0).min(0.85)}else{0.0};
+        self.veil=if t.see_through(){veil}else{0.0};
+        if veil>0.0&&!t.see_through(){ctx.layer_painter(LayerId::background()).rect_filled(page_clip,0.0,t.page().gamma_multiply(veil));}
         self.lap(2);
         let shown=self.pending_page.as_ref().map_or(self.page,|p|p.go.page);
         let busy=self.pending_page.is_some()||self.outgoing.is_some();
