@@ -3,8 +3,8 @@
 //! Also holds the page-layout helpers that Live screening, Settings and Help share (page heading, panel heading,
 //! proportional columns whose cards end on one line).
 use super::{Cx,Go,InputKind,Page};
-use crate::{chrome,glass::{self,Depth},motion,theme::{self,Theme,size},widgets};
-use egui::{Align,Color32,CornerRadius,CursorIcon,FontId,Layout,Mesh,Pos2,Rect,RichText,Sense,Shape,Stroke,StrokeKind,Ui,UiBuilder,Vec2,
+use crate::{chrome,glass::{self,Depth},motion,theme::{self,Theme,radius,size,space},widgets};
+use egui::{Align,Color32,CursorIcon,FontId,Layout,Mesh,Pos2,Rect,RichText,Sense,Shape,Stroke,StrokeKind,Ui,UiBuilder,Vec2,
     epaint::{TextShape,Tessellator,TessellationOptions}};
 
 #[derive(Default)]
@@ -17,6 +17,8 @@ pub struct State{
 
 /// The headline racks into focus over this long (web 1.8 s; slowed a little at the owner's request, 16 Dec).
 const RACK:f64=2.1;
+/// A workspace card's hover lift, in and out.
+const CARD_HOVER:f32=0.25;
 
 pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
     let t=*cx.theme;
@@ -34,16 +36,17 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
     let top=ui.cursor().top();
     ui.add_space(30.0+COPY_PAD+((section-78.0-2.0*COPY_PAD-state.hero_copy)/2.0).max(0.0));
     let copy_top=ui.cursor().top();
-    // The copy rises in (1.3 s from 9 points lower), the lead 160 ms behind the heading. (Web 1.1 s and 130 ms; slowed
-    // a little at the owner's request, 16 Dec.)
+    // The copy fades in over 1.3 s in place, the lead 160 ms behind the heading (owner's timing, 16 Dec). Nothing moves
+    // while the headline is blurred: the rack into focus happens where the headline rests.
     let since=(now-started+0.1) as f32;
     let rise=|delay:f32|if t.motion{motion::ease_soft(((since-delay)/1.3).clamp(0.0,1.0))}else{1.0};
     let (head,lead)=(rise(0.0),rise(0.16));
     if head<1.0||lead<1.0{ui.ctx().request_repaint();}
     let q=if t.motion{motion::drift(ui.ctx())}else{0.0};
+    let m=if t.moves(){q}else{0.0};
     let mut scroll=false;
-    motion::shifted_scaled(ui,1.0-0.7*q,Vec2::new(0.0,-64.0*q),1.0-0.015*q,|ui|{
-        motion::shifted(ui,head,Vec2::new(0.0,9.0*(1.0-head)),|ui|{
+    motion::shifted_scaled(ui,1.0-0.7*q,Vec2::new(0.0,-64.0*m),1.0-0.015*m,|ui|{
+        motion::shifted(ui,head,Vec2::ZERO,|ui|{
             // `.eyebrow`: one 16.5-px line (11 px × 1.5), the 7-px dot 9 before the text.
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),16.5),Layout::left_to_right(Align::Center),|ui|{
                 ui.spacing_mut().item_spacing.x=9.0;
@@ -58,7 +61,7 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
             if progress<1.0{ui.ctx().request_repaint();}
         });
         ui.add_space(28.0);
-        motion::shifted(ui,lead,Vec2::new(0.0,9.0*(1.0-lead)),|ui|{
+        motion::shifted(ui,lead,Vec2::ZERO,|ui|{
             let row=ui.available_width().min(650.0);
             ui.allocate_ui_with_layout(Vec2::new(row,52.0),Layout::left_to_right(Align::Center),|ui|{
                 ui.set_width(row);
@@ -73,7 +76,7 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
     if used<section{ui.add_space(section-used);}
 
     // Chapter line.
-    motion::reveal(ui,t.motion,|ui|{
+    motion::reveal(ui,t.motion,t.moves(),|ui|{
         widgets::rule_colored(ui,t.p.rule_strong);
         ui.add_space(16.0);
         let label=|text:&str|RichText::new(text.to_uppercase()).size(10.0).extra_letter_spacing(0.9).color(t.p.muted);
@@ -87,7 +90,7 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
 
     // Workspaces (`.workspace-title`, padding 30 above and 20 below).
     ui.add_space(30.0);
-    let heading=motion::reveal(ui,t.motion,|ui|{
+    let heading=motion::reveal(ui,t.motion,t.moves(),|ui|{
         let block=ui.vertical(|ui|{
             // The 10-px eyebrow sits on the baseline of the block's first line (15-px text, 22.5 tall): 7 points below
             // the line's top. The title's 36.25-px line (29 px × 1.25) follows 7 below that line.
@@ -105,10 +108,10 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
     if scroll{heading.scroll_to_me(Some(Align::Min));}
     ui.add_space(20.0);
     let mut go=None;
-    columns_gap(ui,"home-routes",&[1.0,1.0],900.0,true,12.0,|i,ui,fill|{
+    columns_gap(ui,"home-routes",&[1.0,1.0],900.0,true,space::GUTTER,|i,ui,fill|{
         let route=&ROUTES[i];
-        motion::reveal(ui,t.motion,|ui|{
-            let (clicked,used)=route_card(ui,&t,i,route,fill);
+        motion::reveal(ui,t.motion,t.moves(),|ui|{
+            let (clicked,used)=route_card(ui,&t,i,route,fill,started);
             if clicked{go=Some(Go::to(route.page));}
             used
         })
@@ -117,17 +120,16 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
     // Principle (`.home-principle`, padding 32 above and below): 32 below the cards, not 32 after the item spacing.
     let pending=(ui.cursor().top()-ui.min_rect().bottom()).max(0.0);
     ui.add_space((PRINCIPLE_PAD-pending).max(0.0));
-    motion::reveal(ui,t.motion,|ui|{
+    // The footer keeps `space::FOOTER_GAP` (the principle's own padding) below it.
+    motion::reveal(ui,t.motion,t.moves(),|ui|{
         if principle(ui,&t){go=Some(Go{page:Page::Analysis,input:Some(InputKind::Sample)});}
-        // The bottom padding, less the footer's own space (the footer replaces the pending item spacing).
-        ui.add_space(PRINCIPLE_PAD-chrome::FOOTER_SPACE);
     });
     if go.is_some(){*cx.go=go;}
     #[cfg(debug_assertions)]dev_scroll(ui,page_top);
 }
 
-/// `.home-principle`'s padding above and below its row.
-const PRINCIPLE_PAD:f32=32.0;
+/// `.home-principle`'s padding above and below its row (below it, the footer's own gap).
+const PRINCIPLE_PAD:f32=space::FOOTER_GAP;
 
 /// `.home-principle`: the eyebrow, the two lines of text (the web copy breaks after "decision.") and the link in one
 /// flex row, gaps of 30, all centred on one another. The row is 44 tall: the link's min-height (the two 21-px lines
@@ -200,13 +202,14 @@ pub fn model_count(catalog:&serde_json::Value)->String{
 }
 
 /// "Your network. / In focus." in Inter Display SemiBold with the web build's tracking and its vertical ink gradient
-/// (full ink down to 35 % of the height, 58 % ink at the bottom). It racks into focus: a soft blur and wide tracking
-/// settle over 1.8 s.
+/// (full ink down to 35 % of the height, 58 % ink at the bottom). It racks into focus in place: a soft blur settles
+/// over [`RACK`] seconds while it fades in. The letters keep their final spacing throughout, so nothing moves while it
+/// is blurred.
 fn hero_headline(ui:&mut Ui,t:&Theme,size_px:f32,progress:f32){
     let p=motion::ease_soft(progress.clamp(0.0,1.0));
     // The web keyframes: blur 16 px and opacity 0.15 at the start, blur 2 px and opacity 0.9 at 60 %.
     let (blur,opacity)=if p<0.6{let k=p/0.6;(16.0+(2.0-16.0)*k,0.15+(0.9-0.15)*k)}else{let k=(p-0.6)/0.4;(2.0*(1.0-k),0.9+0.1*k)};
-    let tracking=size_px*(-0.02+(-0.055+0.02)*p);
+    let tracking=size_px*-0.055;
     let mut job=egui::text::LayoutJob::default();
     let font=FontId::new(size_px,theme::display());
     let fmt=|color:Color32|{let mut f=egui::TextFormat::simple(font.clone(),color);f.extra_letter_spacing=tracking;f.line_height=Some(size_px*0.96);f};
@@ -256,8 +259,8 @@ fn tint(mut mesh:Mesh,opacity:f32)->Mesh{
 fn scroll_button(ui:&mut Ui,t:&Theme)->bool{
     let (rect,response)=ui.allocate_exact_size(Vec2::splat(52.0),Sense::click());
     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,"Explore NetSec workspaces"));
-    let hover=ui.ctx().animate_bool_with_time(response.id,response.hovered()||response.has_focus(),if t.motion{0.3}else{0.0});
-    let r=rect.translate(Vec2::new(0.0,3.0*hover));
+    let (hover,_)=widgets::press_state(ui,t,&response,true);
+    let r=rect.translate(Vec2::new(0.0,if t.moves(){3.0*hover}else{0.0}));
     let painter=ui.painter();
     painter.add(glass::shapes(r,26.0,t,Depth::Inset,None));
     if hover>0.0{painter.circle_filled(r.center(),25.5,t.p.accent_strong.gamma_multiply(hover));}
@@ -268,25 +271,28 @@ fn scroll_button(ui:&mut Ui,t:&Theme)->bool{
     response.on_hover_text("Explore NetSec workspaces").clicked()
 }
 
-/// One workspace card: glass panel material (the aurora shows through as its tint), r 8, padding 27. The whole card
-/// opens the workspace. On hover it lifts 5 points, its border turns accent, its shadow deepens and a sheen sweeps
+/// One workspace card: glass panel material (the aurora shows through as its tint), the box shape, padding 28. The
+/// whole card opens the workspace. On hover it lifts 5 points (0.25 s, eased both ways; a colour change only when
+/// motion is reduced), its border turns accent and its shadow deepens; the first hover of a visit also sweeps a sheen
 /// across. The footer sits on the bottom edge so the cards of a row end alike. Returns (clicked, natural height).
-fn route_card(ui:&mut Ui,t:&Theme,index:usize,route:&Route,fill:f32)->(bool,f32){
+fn route_card(ui:&mut Ui,t:&Theme,index:usize,route:&Route,fill:f32,visit:f64)->(bool,f32){
     let id=ui.scope_id().with(("home-route",index));
     let hover_id=id.with("hover");
     let footer_key=id.with("footer");
     let ctx=ui.ctx().clone();
     let now=ui.input(|i|i.time);
     let hovered=ctx.data(|d|d.get_temp::<bool>(hover_id)).unwrap_or(false);
-    let lift=motion::ease_out(ctx.animate_bool_with_time(hover_id,hovered,if t.motion{0.8}else{0.0}));
-    // The sheen sweep restarts each time the pointer enters.
-    let entered_key=id.with("entered");
+    let lift=motion::approach(&ctx,hover_id.with("lift"),if hovered{1.0}else{0.0},t.tween(CARD_HOVER));
+    let rise=if t.moves(){lift}else{0.0};
+    // The sheen sweeps once per visit to Home, on the first hover (a decoration, not feedback: repeated on every pass
+    // of the pointer it would only get in the way).
+    let entered_key=id.with(("entered",visit.to_bits()));
     let entered:f64=ctx.data(|d|d.get_temp(entered_key)).unwrap_or(f64::NEG_INFINITY);
-    // The web padding inside the 1-px border.
-    let pad=1.0+if ui.available_width()<500.0{19.0}else if ctx.content_rect().width()<=1200.0{23.0}else{27.0};
+    // The padding from the outer edge: the card's, a little less on narrower windows.
+    let pad=if ui.available_width()<500.0{20.0}else if ctx.content_rect().width()<=1200.0{space::XL}else{space::CARD};
     let width=ui.available_width();
     let mut natural=0.0;let mut clicked=false;
-    motion::shifted(ui,1.0,Vec2::new(0.0,-5.0*lift),|ui|{
+    motion::shifted(ui,1.0,Vec2::new(0.0,-5.0*rise),|ui|{
         let painter=ui.painter().clone();
         let slot=painter.add(Shape::Noop);
         let start=ui.cursor().min;
@@ -324,7 +330,7 @@ fn route_card(ui:&mut Ui,t:&Theme,index:usize,route:&Route,fill:f32)->(bool,f32)
                 // "Open workspace →" with Inter's own arrow, which nudges 2 points right as the card lifts.
                 let arrow=ui.painter().layout_no_wrap(" \u{2192}".to_owned(),FontId::proportional(10.0),t.p.ink);
                 let (r,_)=ui.allocate_exact_size(arrow.size(),Sense::hover());
-                ui.painter().galley(r.min+Vec2::new(2.0*lift,0.0),arrow,t.p.ink);
+                ui.painter().galley(r.min+Vec2::new(2.0*rise,0.0),arrow,t.p.ink);
                 ui.label(RichText::new("Open workspace").size(10.0).color(t.p.ink));
             });
         });
@@ -335,15 +341,15 @@ fn route_card(ui:&mut Ui,t:&Theme,index:usize,route:&Route,fill:f32)->(bool,f32)
         ui.advance_cursor_after_rect(card);
         // Glass behind the content, plus the hover shadow, border and sheen.
         let mut shapes=Vec::new();
-        if lift>0.01{shapes.push(glass::drop_shadow(card,8.0,[0.0,26.0],50.0,-24.0,Color32::from_rgba_unmultiplied(30,34,90,(0.45*255.0*lift) as u8)));}
-        shapes.push(glass::shapes(card,8.0,t,Depth::Panel,None));
-        if lift>0.01{shapes.push(Shape::Rect(egui::epaint::RectShape::stroke(card,CornerRadius::same(8),Stroke::new(1.0,t.p.accent.gamma_multiply(0.35*lift)),StrokeKind::Inside)));}
+        if lift>0.01{shapes.push(glass::drop_shadow(card,radius::BOX,[0.0,26.0],50.0,-24.0,Color32::from_rgba_unmultiplied(30,34,90,(0.45*255.0*lift) as u8)));}
+        shapes.push(glass::shapes(card,radius::BOX,t,Depth::Panel,None));
+        if lift>0.01{shapes.push(Shape::Rect(egui::epaint::RectShape::stroke(card,radius::cr(radius::BOX),Stroke::new(1.0,t.p.accent.gamma_multiply(0.35*lift)),StrokeKind::Inside)));}
         painter.set(slot,Shape::Vec(shapes));
         glass::register(&ctx,card.intersect(ui.clip_rect()),true);
         let sweep=((now-entered)/1.6).clamp(0.0,1.0) as f32;
-        if hovered&&t.motion&&sweep<1.0{
+        if hovered&&t.moves()&&sweep<1.0{
             let fade=((now-entered)/0.3).clamp(0.0,1.0) as f32;
-            let x=card.center().x+card.width()*(-0.4+0.8*motion::ease_out(sweep));
+            let x=card.center().x+card.width()*(-0.4+0.8*motion::ease_ui(sweep));
             let band=Rect::from_center_size(Pos2::new(x,card.center().y),Vec2::new(card.width()*2.2,card.height()*1.8));
             let glow=Color32::from_white_alpha(((if t.dark{0.07}else{0.38})*255.0*fade) as u8);
             painter.with_clip_rect(card.intersect(ui.clip_rect())).add(motion::gradient_rect(band,0.0,105.0,&[(0.4,Color32::TRANSPARENT),(0.5,glow),(0.6,Color32::TRANSPARENT)]));
@@ -352,9 +358,9 @@ fn route_card(ui:&mut Ui,t:&Theme,index:usize,route:&Route,fill:f32)->(bool,f32)
         let response=ui.interact(card,id,Sense::click());
         let title=route.title;
         response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Link,true,format!("{title}: open workspace")));
-        if response.hovered()&&!hovered{ctx.data_mut(|d|d.insert_temp(entered_key,now));}
+        if response.hovered()&&!hovered&&entered==f64::NEG_INFINITY{ctx.data_mut(|d|d.insert_temp(entered_key,now));}
         ctx.data_mut(|d|d.insert_temp(hover_id,response.hovered()));
-        widgets::focus_ring(ui,t,&response,card,8.0);
+        widgets::focus_ring(ui,t,&response,card,radius::BOX);
         clicked=response.on_hover_cursor(CursorIcon::PointingHand).clicked();
     });
     (clicked,natural)
@@ -400,7 +406,7 @@ pub(crate) fn field_label(ui:&mut Ui,t:&Theme,text:&str)->egui::Response{
 /// `cell(i, ui, fill)` draws one cell and returns its natural content height (`fill_to` does both). With `equal`,
 /// `fill` is the tallest cell's content height from the last frame, so the cards of a row end on one line.
 pub(crate) fn columns(ui:&mut Ui,id:&str,shares:&[f32],stack_below:f32,equal:bool,cell:impl FnMut(usize,&mut Ui,f32)->f32){
-    columns_gap(ui,id,shares,stack_below,equal,18.0,cell);
+    columns_gap(ui,id,shares,stack_below,equal,space::GUTTER,cell);
 }
 /// `columns` with a chosen gap.
 pub(crate) fn columns_gap(ui:&mut Ui,id:&str,shares:&[f32],stack_below:f32,equal:bool,gap:f32,mut cell:impl FnMut(usize,&mut Ui,f32)->f32){

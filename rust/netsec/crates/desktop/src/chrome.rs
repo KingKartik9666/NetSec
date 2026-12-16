@@ -1,8 +1,8 @@
 //! Window chrome for the frameless window (web `Chrome.tsx`, `LiquidNav.tsx`, `ThemeToggle.tsx`): the title bar with
 //! its drawn glyphs and hue-tinted hover pills, resize edges, the floating header (wordmark, glass navigation tray with
 //! a springy lens, "Local / CPU", theme button) that frosts into a band once the page scrolls, and the footer.
-use crate::{glass::{self,Depth},motion::{self,Glide},screens::{Go,Page},theme::{self,Theme}};
-use egui::{Color32,CornerRadius,CursorIcon,FontId,Id,Order,Pos2,Rect,ResizeDirection,Sense,Shape,Stroke,Ui,Vec2,ViewportCommand,epaint::CubicBezierShape};
+use crate::{glass::{self,Depth},motion::{self,Glide},screens::{Go,Page},theme::{self,Theme,radius,space}};
+use egui::{Color32,CursorIcon,FontId,Id,Order,Pos2,Rect,ResizeDirection,Sense,Shape,Stroke,Ui,Vec2,ViewportCommand,epaint::CubicBezierShape};
 
 pub const TITLE_BAR:f32=36.0;
 /// Header box height (24-px padding around the 52-px tray).
@@ -11,9 +11,8 @@ pub const HEADER:f32=100.0;
 pub const TUCK:f32=18.0;
 const EDGE:f32=5.0;
 
-/// The order of the navigation tray (and of page-transition direction).
+/// The order of the navigation tray.
 pub const NAV_ORDER:[Page;5]=[Page::Home,Page::Live,Page::Analysis,Page::Settings,Page::Help];
-pub fn nav_index(page:Page)->usize{NAV_ORDER.iter().position(|p|*p==page).unwrap_or(0)}
 
 /// The custom title bar across the top of the window.
 pub fn title_bar(ui:&mut Ui,t:&Theme){
@@ -29,15 +28,17 @@ pub fn title_bar(ui:&mut Ui,t:&Theme){
     let mut caption=egui::TextFormat::simple(FontId::proportional(9.5),t.p.muted);caption.extra_letter_spacing=1.0;caption.valign=egui::Align::Center;
     job.append("Local security workspace",14.0,caption);
     let galley=painter.layout_job(job);
-    painter.galley(Pos2::new(rect.left()+17.0,rect.center().y-galley.size().y*0.5),galley,t.p.ink);
+    painter.galley(Pos2::new(rect.left()+space::L,rect.center().y-galley.size().y*0.5),galley,t.p.ink);
     let maximized=ctx.input(|i|i.viewport().maximized.unwrap_or(false));
-    let buttons_left=rect.right()-6.0-44.0*3.0-4.0;
+    // Flush with the window's right edge: the close pill then sits XS inside the window corner and shares its centre.
+    const BUTTON_W:f32=44.0;const BUTTON_GAP:f32=2.0;
+    let buttons_left=rect.right()-3.0*BUTTON_W-2.0*BUTTON_GAP;
     let drag=ui.interact(Rect::from_min_max(rect.min,Pos2::new(buttons_left,rect.bottom())),Id::unique("netsec-title-drag"),Sense::click_and_drag());
     if drag.double_clicked(){ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));}
     else if drag.drag_started_by(egui::PointerButton::Primary){ctx.send_viewport_cmd(ViewportCommand::StartDrag);}
     let controls=[(0,"Minimize window",t.p.wc_min),(1,if maximized{"Restore window"}else{"Maximize window"},t.p.wc_max),(2,"Close NetSec",t.p.wc_close_a)];
     for (i,(kind,tip,hue)) in controls.into_iter().enumerate(){
-        let r=Rect::from_min_size(Pos2::new(buttons_left+46.0*i as f32,rect.top()),Vec2::new(44.0,rect.height()-1.0));
+        let r=Rect::from_min_size(Pos2::new(buttons_left+(BUTTON_W+BUTTON_GAP)*i as f32,rect.top()),Vec2::new(BUTTON_W,rect.height()-1.0));
         let response=ui.interact(r,Id::unique(("netsec-window-button",kind)),Sense::click());
         response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,tip));
         // Web timings (all ease-out): the pill fades in over .3 s and grows over .5 s, the glyph moves over .6 s, the
@@ -48,18 +49,23 @@ pub fn title_bar(ui:&mut Ui,t:&Theme){
         let grow=motion::approach(&ctx,response.id.with("grow"),over,t.tween(0.5));
         let tint=motion::approach(&ctx,response.id.with("tint"),over,t.tween(0.35));
         let e=motion::approach(&ctx,response.id.with("glyph"),over,t.tween(0.6));
-        let press=motion::approach(&ctx,response.id.with("press"),if down{1.0}else{0.0},t.tween(if down{0.12}else{0.5}));
+        let press=motion::approach(&ctx,response.id.with("press"),if down{1.0}else{0.0},t.tween(if down{motion::tokens::PRESS}else{motion::tokens::RELEASE}));
+        // Reduced motion: the pill and glyph fade in place (no growth, press scale or glyph travel).
+        let (grow,press,e)=if t.moves(){(grow,press,e)}else{(1.0,0.0,0.0)};
         let mut bg=t.p.bg.blend(t.p.glass_strong);
         if hover>0.0{
-            let pill=Rect::from_center_size(r.center(),Vec2::new(r.width()-8.0,r.height()-10.0)*(0.82+0.18*grow)*(1.0-0.1*press));
+            // XS inside the button on every side; at the window corner that makes it concentric with the window.
+            let pill=Rect::from_center_size(r.center(),r.shrink(space::XS).size()*(0.82+0.18*grow)*(1.0-0.1*press));
+            let corner=radius::nested(radius::WINDOW,space::XS);
             if kind==2{
-                painter.add(egui::Shadow{offset:[0,6],blur:20,spread:0,color:t.p.wc_close_b.gamma_multiply(0.8*hover)}.as_shape(pill.shrink(6.0),CornerRadius::same(9)));
-                painter.add(motion::gradient_rect(pill,9.0,135.0,&[(0.0,t.p.wc_close_a.gamma_multiply(hover)),(1.0,t.p.wc_close_b.gamma_multiply(hover))]));
+                // A soft red bloom under the close pill: centred, no offset, so it never reads as a dropped box.
+                painter.add(egui::Shadow{offset:[0,0],blur:16,spread:0,color:t.p.wc_close_b.gamma_multiply(0.45*hover)}.as_shape(pill.shrink(space::XS),radius::cr(corner-space::XS)));
+                painter.add(motion::gradient_rect(pill,corner,135.0,&[(0.0,t.p.wc_close_a.gamma_multiply(hover)),(1.0,t.p.wc_close_b.gamma_multiply(hover))]));
                 bg=motion::mix(bg,motion::mix(t.p.wc_close_a,t.p.wc_close_b,0.5),hover);
             }else{
-                painter.rect(pill,CornerRadius::same(9),hue.gamma_multiply(0.16*hover),Stroke::new(1.0,hue.gamma_multiply(0.28*hover)),egui::StrokeKind::Inside);
+                painter.rect(pill,radius::cr(corner),hue.gamma_multiply(0.16*hover),Stroke::new(1.0,hue.gamma_multiply(0.28*hover)),egui::StrokeKind::Inside);
             }
-            painter.add(glass::rims(pill,9.0,Color32::from_white_alpha((90.0*hover) as u8),Color32::TRANSPARENT));
+            painter.add(glass::rims(pill,corner,Color32::from_white_alpha((90.0*hover) as u8),Color32::TRANSPARENT));
         }
         let ink=if kind==2{motion::mix(t.p.ink.gamma_multiply(0.7),Color32::WHITE,tint)}else{motion::mix(t.p.ink.gamma_multiply(0.7),hue,tint)};
         let glyph=Rect::from_center_size(r.center(),Vec2::splat(17.0));
@@ -155,7 +161,7 @@ pub struct Nav{glide:Option<Glide>,shown:Option<Page>,icon:Option<IconTween>,dra
 #[derive(Clone,Debug,Default)]
 struct NavDrag{grab:f32,centre:f32,samples:Vec<(f64,f32)>,stretch:f32}
 
-/// The theme icon's morph (web `ThemeToggle`): the shape moves over .8 s EASE_OUT and the rays fade over .5 s `ease`.
+/// The theme icon's morph (web `ThemeToggle`): the shape moves over .8 s on the UI ease-out and the rays fade over .5 s `ease`.
 /// A flip mid-way restarts both from where they are, as a CSS transition does.
 #[derive(Clone,Copy,Debug)]
 struct IconTween{from:f32,to:f32,rays_from:f32,started:f64}
@@ -165,7 +171,7 @@ impl IconTween{
     /// 0 = sun, 1 = moon; exactly the target once the morph ends.
     fn moon(&self,now:f64)->f32{
         let p=((now-self.started)/Self::MORPH).clamp(0.0,1.0) as f32;
-        if p>=1.0{self.to}else{self.from+(self.to-self.from)*motion::ease_out(p)}
+        if p>=1.0{self.to}else{self.from+(self.to-self.from)*motion::ease_ui(p)}
     }
     fn rays(&self,now:f64)->f32{
         let p=((now-self.started)/Self::RAYS).clamp(0.0,1.0) as f32;
@@ -200,7 +206,7 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             painter.hline(visible.x_range(),visible.bottom()-0.5,Stroke::new(1.0,t.p.glass_line.gamma_multiply(band)));
             if band>0.5{glass::register(ctx,visible,false);}
         }
-        let side=if screen.width()>=1500.0{64.0}else{48.0};
+        let side=space::page_side(screen.width());
         let content=rect.shrink2(Vec2::new(side,0.0));
         let mid=content.center().y;
         // Wordmark (click: Home).
@@ -237,7 +243,7 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             let glide=nav.glide.get_or_insert_with(||Glide::settled(target));
             if nav.shown!=Some(page)||glide.target()!=target{
                 let thrown=std::mem::take(&mut nav.thrown);
-                *glide=if t.motion&&nav.shown.is_some()&&nav.shown!=Some(page){Glide::thrown(glide.rect(),target,edge,thrown)}else{Glide::settled(target)};
+                *glide=if t.moves()&&nav.shown.is_some()&&nav.shown!=Some(page){Glide::thrown(glide.rect(),target,edge,thrown)}else{Glide::settled(target)};
                 nav.shown=Some(page);
             }
             let rects:Vec<Rect>=slots.iter().map(|(_,r)|*r).collect();
@@ -258,10 +264,11 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Tab,true,p.label()));
             ctx.accesskit_node_builder(response.id,|node|node.set_selected(current));
             let family=if current{theme::semibold()}else{theme::medium()};
-            let ink=if current{t.p.ink}else{motion::mix(t.p.ink.gamma_multiply(0.74),t.p.ink,hover)};
+            // Resting tabs use the palette's rest alpha (1.0 in Modern light: body text stays black there).
+            let ink=if current{t.p.ink}else{motion::mix(t.p.ink.gamma_multiply(t.p.rest),t.p.ink,hover)};
             let galley=painter.layout_no_wrap(p.label().into(),FontId::new(12.0,family),ink);
             painter.galley(r.center()-galley.size()*0.5,galley,ink);
-            if response.has_focus(){painter.rect_stroke(r.expand(3.0),CornerRadius::same(255),Stroke::new(2.0,t.p.accent),egui::StrokeKind::Outside);}
+            if response.has_focus(){painter.rect_stroke(r.expand(3.0),radius::cr(radius::pill(r.height()+6.0)),Stroke::new(2.0,t.p.accent),egui::StrokeKind::Outside);}
             let cursor=if !current{CursorIcon::PointingHand}else if nav.drag.is_some(){CursorIcon::Grabbing}else{CursorIcon::Grab};
             if response.on_hover_cursor(cursor).clicked()&&!current{out.go=Some(Go::to(p));}
         }
@@ -272,22 +279,25 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
         let label=if t.dark{"Switch to the light theme"}else{"Switch to the dark theme"};
         response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,label));
         let hover=motion::approach(ctx,response.id.with("hover"),if response.hovered()||response.has_focus(){1.0}else{0.0},t.tween(0.45));
-        let press=motion::approach(ctx,response.id.with("press"),if response.is_pointer_button_down_on(){1.0}else{0.0},t.tween(if response.is_pointer_button_down_on(){0.12}else{0.45}));
-        let r=Rect::from_center_size(button.center(),button.size()*(1.0+0.06*hover-0.08*press));
+        let down=response.is_pointer_button_down_on();
+        let press=motion::approach(ctx,response.id.with("press"),if down{1.0}else{0.0},t.tween(if down{motion::tokens::PRESS}else{motion::tokens::RELEASE}));
+        let grow=if t.moves(){0.06*hover-0.08*press}else{0.0};
+        let r=Rect::from_center_size(button.center(),button.size()*(1.0+grow));
         painter.add(glass::shapes(r,r.width()*0.5,t,Depth::Control,None));
         glass::register(ctx,r,false);
         // The icon morphs over .8 s (rays over .5 s); reduced motion switches it at once.
         let moon=icon_moon(t.dark);let now=ctx.input(|i|i.time);
         let icon=nav.icon.get_or_insert(IconTween::at_rest(moon));
-        if t.motion{icon.retarget(moon,now);if icon.moving(now){ctx.request_repaint();}}else{*icon=IconTween::at_rest(moon);}
-        theme_icon(&painter,r.center(),20.0,icon.moon(now),icon.rays(now),(-12.0f32*hover).to_radians(),t.p.ink);
+        if t.moves(){icon.retarget(moon,now);if icon.moving(now){ctx.request_repaint();}}else{*icon=IconTween::at_rest(moon);}
+        let turn=if t.moves(){(-12.0f32*hover).to_radians()}else{0.0};
+        theme_icon(&painter,r.center(),20.0,icon.moon(now),icon.rays(now),turn,t.p.ink);
         if response.has_focus(){painter.circle_stroke(r.center(),r.width()*0.5+3.0,Stroke::new(2.0,t.p.accent));}
         if response.on_hover_text(label).clicked(){out.toggle_theme=Some(button.center());}
         let mut f=egui::TextFormat::simple(FontId::proportional(10.0),t.p.muted);f.extra_letter_spacing=0.7;
         let mut job=egui::text::LayoutJob::default();job.append("LOCAL / CPU",0.0,f);
         let status=painter.layout_job(job);
-        let at=Pos2::new(button.left()-4.0-18.0-status.size().x,mid-status.size().y*0.5);
-        let dot=Pos2::new(at.x-13.0,mid);
+        let at=Pos2::new(button.left()-space::XL-status.size().x,mid-status.size().y*0.5);
+        let dot=Pos2::new(at.x-space::S-6.0,mid);
         painter.circle_filled(dot,6.0,t.p.teal.gamma_multiply(0.22));painter.circle_filled(dot,3.0,t.p.teal);
         let status_rect=Rect::from_min_size(at,status.size()).union(Rect::from_center_size(dot,Vec2::splat(12.0)));
         painter.galley(at,status,t.p.muted);
@@ -318,7 +328,7 @@ fn drag_lens(ctx:&egui::Context,t:&Theme,nav:&mut Nav,responses:&[(Page,Rect,egu
         nav.drag=None;
         let edge=landing==0||landing+1==slots.len();
         if NAV_ORDER[landing]==page{
-            nav.glide=Some(if t.motion{Glide::thrown(at,target,edge,velocity)}else{Glide::settled(target)});
+            nav.glide=Some(if t.moves(){Glide::thrown(at,target,edge,velocity)}else{Glide::settled(target)});
         }else{
             // The glide to the new tab starts where the lens was let go, at the speed it was thrown.
             nav.glide=Some(Glide::settled(at));nav.thrown=velocity;
@@ -334,7 +344,7 @@ fn drag_lens(ctx:&egui::Context,t:&Theme,nav:&mut Nav,responses:&[(Page,Rect,egu
     }
     // Speed shows as stretch, relaxing like jelly when the pointer slows.
     let speed=motion::drag_speed(&drag.samples,now).abs();
-    let goal=if t.motion{(speed/5000.0).min(0.16)}else{0.0};
+    let goal=if t.moves(){(speed/5000.0).min(0.16)}else{0.0};
     drag.stretch+=(goal-drag.stretch)*(1.0-(-12.0*dt).exp());
     ctx.request_repaint();
     let r=motion::lens_follow(slots,drag.centre);let s=drag.stretch;
@@ -390,10 +400,9 @@ fn open_outlines(shape:Shape)->Shape{
     }
 }
 
-/// The space between the page's last block and the footer rule. The web footer has no top margin: the gap is the last
-/// block's `margin-bottom` (26 on CSV analysis and Live screening). A page whose last block has a larger margin adds
-/// the difference with `add_space` before the footer.
-pub const FOOTER_SPACE:f32=26.0;
+/// The space between the page's last block and the footer rule: one step above the page gutter, the same on every
+/// page (pages add nothing of their own before the footer).
+pub const FOOTER_SPACE:f32=space::FOOTER_GAP;
 
 /// The page footer: wordmark, the line "Local inference. Human judgement." and a link to Help. Returns true when the
 /// link was clicked.
@@ -403,14 +412,14 @@ pub const FOOTER_SPACE:f32=26.0;
 pub fn footer(ui:&mut Ui,t:&Theme)->bool{
     let trailing=(ui.cursor().top()-ui.min_rect().bottom()).max(0.0);
     ui.add_space(FOOTER_SPACE-trailing);
-    // CSS has no item spacing: the rule, 27, the row and 33 below it are exact. (A scope, so the page's spacing is left
-    // as it was.)
+    // No item spacing: the rule, a gutter, the row and the same gutter below it are exact. (A scope, so the page's
+    // spacing is left as it was.)
     ui.scope(|ui|{ui.spacing_mut().item_spacing.y=0.0;footer_row(ui,t)}).inner
 }
 
 fn footer_row(ui:&mut Ui,t:&Theme)->bool{
     crate::widgets::rule_colored(ui,t.p.glass_line);
-    ui.add_space(27.0);
+    ui.add_space(space::GUTTER);
     let (rect,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),40.0),Sense::hover());
     let painter=ui.painter();
     // `.footer-brand`: 26 px, weight 650, -1.1 px. Chromium draws it at optical size 26; Inter Display SemiBold gives
@@ -435,10 +444,16 @@ fn footer_row(ui:&mut Ui,t:&Theme)->bool{
     painter.galley(Pos2::new(rect.left()+mark_width+free*0.5,rect.center().y-line.size().y*0.5),line,t.p.muted);
     let response=ui.interact(link_rect,ui.scope_id().with("footer-help"),Sense::click());
     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Link,true,"Understand the evidence"));
-    let ink=if response.hovered(){t.p.ink}else{t.p.muted};
-    ui.painter().galley_with_override_text_color(Pos2::new(link_rect.left(),link_rect.center().y-link.size().y*0.5),link,ink);
+    // Where muted already equals ink (Modern light: black text), the colour cannot signal hover, so an underline fades in.
+    let hover=motion::approach(ui.ctx(),response.id.with("hover"),if response.hovered()||response.has_focus(){1.0}else{0.0},t.tween(motion::tokens::HOVER));
+    let ink=motion::mix(t.p.muted,t.p.ink,hover);
+    let text_at=Pos2::new(link_rect.left(),link_rect.center().y-link.size().y*0.5);
+    let text=Rect::from_min_size(text_at,link.size());
+    ui.painter().galley_with_override_text_color(text_at,link,ink);
+    if hover>0.0{ui.painter().hline(text.x_range(),text.bottom()-1.5,Stroke::new(1.0,ink.gamma_multiply(hover)));}
+    crate::widgets::focus_ring(ui,t,&response,text.expand2(Vec2::new(space::XS,1.0)),radius::CONTROL);
     let clicked=response.on_hover_text("Open Help").on_hover_cursor(CursorIcon::PointingHand).clicked();
-    ui.add_space(33.0);
+    ui.add_space(space::GUTTER);
     clicked
 }
 
@@ -485,7 +500,7 @@ pub fn wordmark(t:&Theme,size_px:f32)->egui::text::LayoutJob{
         icon.retarget(1.0,10.0);
         // The rays are gone at .5 s while the shape still moves until .8 s, then rests exactly on the moon.
         assert!(icon.rays(10.5)==0.0&&icon.moon(10.5)<1.0&&icon.moving(10.5));
-        assert!((icon.moon(10.4)-motion::ease_out(0.5)).abs()<1e-6);
+        assert!((icon.moon(10.4)-motion::ease_ui(0.5)).abs()<1e-6);
         assert_eq!((icon.moon(10.8),icon.rays(10.8)),(1.0,0.0));
         assert!(!icon.moving(10.8));
         // Flipping back mid-way starts from where it is: no jump.

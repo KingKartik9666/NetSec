@@ -4,17 +4,17 @@
 //!
 //! Layout follows the web build's `.settings-card` panels exactly: CSS has no item spacing, so the page sets egui's
 //! vertical item spacing to zero and adds every gap from the stylesheet (heading row, intro 12, facts 18 / 18,
-//! summary 32, panels 30 apart).
+//! summary 32, panels one gutter apart).
 use super::{Cx,help::{GAP as GRID_GAP,STACK_BELOW,panel,text_block,text_label},home::{columns_gap,fill_to,page_heading,split_row}};
-use crate::{bridge::Task,logic::live::metadata_value,pack::{Snapshot,Status},platform,prefs,theme::{self,Theme},widgets::{self,Tone}};
+use crate::{bridge::Task,logic::live::metadata_value,pack::{Snapshot,Status},platform,prefs,theme::{self,Theme,radius,space},widgets::{self,Tone}};
 use egui::{Align,Color32,FontId,Layout,Pos2,Rect,RichText,Sense,Shape,Stroke,Ui,UiBuilder,Vec2};
 use serde_json::Value;
 
 #[derive(Default)]
 pub struct State{started:bool,settings:Option<Value>,task:Option<Task<Value>>,error:String}
 
-/// The gap between panels (web `.settings-card{margin-bottom:30px}`), also kept above the footer's rule.
-const PANEL_GAP:f32=30.0;
+/// The gap between panels: the page gutter.
+const PANEL_GAP:f32=space::GUTTER;
 
 pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
     let t=*cx.theme;
@@ -62,7 +62,7 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
     ui.add_space(PANEL_GAP);
 
     let data_dir=cx.data_dir.display().to_string();
-    // Two panels side by side (the help grid's 1fr 1fr with a 22-point gap), stacked below a 900-wide window.
+    // Two panels side by side (the help grid's 1fr 1fr, one gutter apart), stacked below a 900-wide window.
     columns_gap(ui,"settings-app",&[1.0,1.0],STACK_BELOW,true,GRID_GAP,|i,ui,fill|{
         panel(ui,&t,|ui|{
             if i==0{
@@ -106,8 +106,7 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
             fill_to(ui,fill)
         })
     });
-    // The footer adds its own space above its rule; the panels end `PANEL_GAP` above it, as on the web.
-    ui.add_space(PANEL_GAP-crate::chrome::FOOTER_SPACE);
+    // The footer keeps its own gap (`space::FOOTER_GAP`) above its rule.
     #[cfg(debug_assertions)]super::home::dev_scroll(ui,top);
 }
 
@@ -155,7 +154,7 @@ fn facts(ui:&mut Ui,t:&Theme,rows:&[(String,String)]){
 
 /// A web `<details>`: the summary row (12 px ink, line-height 1.7, at least 32 high, the whole width clickable) with a
 /// small "▶" marker that points down when open (no motion, as in Chromium), then the pretty-printed JSON in a soft
-/// block (`pre.evidence-json`: mono 11/1.7, padding 14, radius 8, at most 330 high and scrolling, 11 points of margin).
+/// block (mono 11/1.7, the box shape, `space::BLOCK` padding, at most 330 high and scrolling, 11 points of margin).
 fn details(ui:&mut Ui,t:&Theme,id:&str,title:&str,value:&Value){
     let id=ui.make_persistent_id(id);
     let mut open=ui.data(|d|d.get_temp::<bool>(id)).unwrap_or_else(details_open_at_first);
@@ -175,19 +174,19 @@ fn details(ui:&mut Ui,t:&Theme,id:&str,title:&str,value:&Value){
         let points=if open{vec![Pos2::new(x,cy-3.0),Pos2::new(x+8.0,cy-3.0),Pos2::new(x+4.0,cy+3.5)]}
             else{vec![Pos2::new(x,cy-4.0),Pos2::new(x+6.5,cy),Pos2::new(x,cy+4.0)]};
         painter.add(Shape::convex_polygon(points,t.p.ink,Stroke::NONE));
-        widgets::focus_ring(ui,t,&response,rect,2.0);
+        widgets::focus_ring(ui,t,&response,rect,radius::CONTROL);
     }
     let _=response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !open{return;}
     ui.add_space(11.0);
     let json=serde_json::to_string_pretty(value).unwrap_or_default();
-    egui::Frame::new().fill(t.p.soft).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(14)).show(ui,|ui|{
+    egui::Frame::new().fill(t.p.soft).corner_radius(radius::cr(radius::BOX)).inner_margin(egui::Margin::same(space::BLOCK as i8)).show(ui,|ui|{
         ui.set_width(ui.available_width());
         // Chromium clips `overflow:auto` with no fade; egui's fade would paint the block's fill over itself again in a
         // darker band at the clipped edge.
         ui.spacing_mut().scroll.fade.strength=0.0;
         // 330 high at most including the padding; long JSON scrolls inside that height (not the page's leftover height).
-        egui::ScrollArea::vertical().id_salt((id,"scroll")).max_height(330.0-28.0).min_scrolled_height(330.0-28.0).auto_shrink([false,true]).show(ui,|ui|{
+        egui::ScrollArea::vertical().id_salt((id,"scroll")).max_height(330.0-2.0*space::BLOCK).min_scrolled_height(330.0-2.0*space::BLOCK).auto_shrink([false,true]).show(ui,|ui|{
             ui.add(egui::Label::new(RichText::new(json).family(egui::FontFamily::Monospace).size(11.0).line_height(Some(18.7)).color(t.p.ink)).selectable(true).wrap());
         });
     });

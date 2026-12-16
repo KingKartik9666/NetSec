@@ -3,7 +3,7 @@
 //! reduced motion.
 use crate::{backdrop,boot::{self,Boot,Decision,Phase,StepState},bridge::{Bridge,Task},chrome,motion,pack::{LanguagePack,Snapshot,Status},platform,prefs,
     screens::{self,Cx,Go,Page},theme::{self,Theme,size},usage::Usage,widgets::{self,Tone}};
-use egui::{Align,Color32,CornerRadius,Frame,LayerId,Layout,Margin,Order,Pos2,RichText,Stroke,Vec2,ViewportCommand};
+use egui::{Align,Color32,Frame,LayerId,Layout,Margin,Order,Pos2,RichText,Stroke,Vec2,ViewportCommand};
 use serde_json::{Value,json};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
@@ -17,15 +17,15 @@ const TIPS:[&str;4]=[
 #[derive(PartialEq,Eq,Clone,Copy)]
 enum Exit{None,Asking,Closing}
 
-/// Page change (web router "haze"): the outgoing page, frozen as a screenshot, drifts away sideways and fades over
-/// 550 ms while the new page condenses in from the other side over 950 ms after an 80 ms delay.
-const PAGE_OUT:f64=0.55;
-const PAGE_DELAY:f64=0.08;
-const PAGE_IN:f64=0.95;
-/// The theme wave: the new theme spreads in a circle from the theme button over 1.6 s.
-const WAVE:f64=1.6;
+/// Page change: the outgoing page, frozen as a screenshot, fades and diffuses where it is (no drift, so nothing blurs
+/// while it moves) over 220 ms; 40 ms in, the new page pops in place (fade, scale .985 to 1) over 240 ms.
+use motion::tokens::{PAGE_OUT,PAGE_DELAY,PAGE_IN};
+/// The incoming page's starting scale (a pop, about the visible viewport's centre).
+const PAGE_FROM:f32=0.985;
+/// The theme wave: the new theme spreads in a circle from the theme button over 0.8 s.
+const WAVE:f64=0.8;
 /// Boot to workspace (owner, 16 Dec: slower, so loading never looks like a jump). Once the runtime is ready the ring
-/// finishes, holds `ARRIVE_HOLD`, and the boot column fades and lifts away over `ARRIVE_OUT`. The workspace then makes
+/// finishes, holds `ARRIVE_HOLD`, and the boot column fades and diffuses in place over `ARRIVE_OUT`. The workspace then makes
 /// a gentler first entrance: `ARRIVE_DELAY` hidden (its first and heaviest frame, about 13 ms, renders unseen), then a
 /// fade and rise over `ARRIVE_IN`, header included, with no sideways slide.
 const ARRIVE_HOLD:f64=0.25;
@@ -35,10 +35,12 @@ const ARRIVE_IN:f64=1.2;
 /// Reduced motion: plain fades instead.
 const FADE_IN:f64=0.2;
 const FADE_OUT:f64=0.16;
-const WAVE_FADE:f64=0.25;
+const WAVE_FADE:f64=0.2;
 /// In the Modern look a theme change crossfades over this long: the circular wave would show the new page through
 /// the old frame, which is itself see-through.
-const MODERN_THEME_FADE:f64=0.4;
+const MODERN_THEME_FADE:f64=0.25;
+/// The boot column's diffusion as it leaves, in points.
+const ARRIVE_DIFFUSE:f32=6.0;
 /// A change of look eases the page between opaque and the Modern tint over this long.
 const LOOK_EASE:f32=0.35;
 
@@ -61,14 +63,14 @@ struct PendingTheme{preference:prefs::Theme,origin:Pos2,shot:ShotSlot,asked:f64}
 struct Wave{texture:egui::TextureHandle,origin:Pos2,started:f64}
 struct PendingPage{go:Go,shot:Option<ShotSlot>,asked:f64}
 /// The frozen outgoing page: the screenshot region below the header (`crop`), as a blur pyramid (full resolution
-/// first, each with the texture coordinate where the region ends).
-struct Outgoing{levels:Vec<(egui::TextureHandle,egui::Vec2)>,crop:egui::Rect,started:f64,dir:f32,
-    /// Reduced motion: a plain 160 ms fade, no drift, scale or blur.
+/// first, each with the texture coordinate where the region ends). It never moves.
+struct Outgoing{levels:Vec<(egui::TextureHandle,egui::Vec2)>,crop:egui::Rect,started:f64,
+    /// Reduced motion: a plain 160 ms fade, no diffusion.
     fade:bool,
-    /// Taken over Modern's blurred capture (the frame holds the background): the page stays in place and blurs no more
-    /// than the background already is, so only its content visibly leaves. Points; `None` otherwise.
-    still:Option<f32>}
-/// The outgoing page's blur reaches σ 18 points; halvings down to 1/32 cover it (spec §0.3).
+    /// Taken over Modern's blurred capture (the frame holds the blurred desktop): the page diffuses no further than the
+    /// desktop already is, so only its content visibly leaves. Points; `None` otherwise.
+    cap:Option<f32>}
+/// The outgoing page diffuses to σ 10 points (15 pixels at 150 %); halvings down to 1/32 cover it.
 const BLUR_HALVINGS:usize=5;
 
 pub struct NetSecApp{
@@ -79,11 +81,10 @@ pub struct NetSecApp{
     catalog:Value,samples:Value,catalog_task:Option<Task<Result<(Value,Value),String>>>,catalog_error:String,
     exit:Exit,allow_close:Arc<AtomicBool>,power_saver:bool,power_checked:Instant,motion:bool,started:Instant,
     nav:chrome::Nav,scroll_y:f32,wheel:motion::WheelGlide,wheel_to:Option<f32>,header_bottom:f32,backdrop:backdrop::Backdrop,
-    pending_page:Option<PendingPage>,outgoing:Option<Outgoing>,entered:f64,dir:f32,to_top:bool,
-    /// Modern look: this frame's page-change haze, applied by fading the outgoing page (a sheet of the tint would hide
-    /// the desktop as well).
-    veil:f32,
+    pending_page:Option<PendingPage>,outgoing:Option<Outgoing>,entered:f64,to_top:bool,
     pending_theme:Option<PendingTheme>,wave:Option<Wave>,restyle:bool,
+    /// When the exit dialog began to leave (it fades and diffuses out before it is gone).
+    exit_leaving:Option<f64>,
     /// The boot ring's shown progress (eased toward the real value), when the boot column began to leave, whether the
     /// workspace has taken over, and whether its entrance is the first (gentler) one.
     ring:f32,outro:Option<f64>,arrived:bool,first_entry:bool,
@@ -125,9 +126,9 @@ impl NetSecApp{
             exit:Exit::None,allow_close:Arc::new(AtomicBool::new(false)),power_saver:platform::on_battery(),power_checked:Instant::now(),
             motion:platform::animations_enabled(),started:Instant::now(),
             nav:Default::default(),scroll_y:0.0,wheel:Default::default(),wheel_to:None,header_bottom:chrome::TITLE_BAR+chrome::HEADER,backdrop:Default::default(),
-            pending_page:None,outgoing:None,entered:f64::NEG_INFINITY,dir:1.0,to_top:false,pending_theme:None,wave:None,restyle:false,
+            pending_page:None,outgoing:None,entered:f64::NEG_INFINITY,to_top:false,pending_theme:None,wave:None,restyle:false,exit_leaving:None,
             ring:0.0,outro:None,arrived:false,first_entry:false,
-            look,composited,build,blocker,blocker_checked:0.0,clear:if modern{1.0}else{0.0},clear_last:None,styled_modern:modern,veil:0.0,
+            look,composited,build,blocker,blocker_checked:0.0,clear:if modern{1.0}else{0.0},clear_last:None,styled_modern:modern,
             glass,behind:Default::default(),window:platform::window_id(cc),drawn_behind:false,covered:false,glass_changed:None,
             #[cfg(debug_assertions)]shots:crate::devshots::DevShots::from_env(),
             #[cfg(debug_assertions)]frames:crate::devshots::FrameLog::from_env(),
@@ -161,7 +162,12 @@ impl NetSecApp{
         let image=pending.shot.lock().expect("theme shot").take();
         if let Some(image)=image{
             let pending=self.pending_theme.take().expect("pending theme");
-            let texture=ctx.load_texture("netsec-theme-wave",Arc::unwrap_or_clone(image),egui::TextureOptions::LINEAR);
+            // See-through: the frame holds the old theme's tint over the desktop, and the new page paints its own tint
+            // under the crossfade; take the old tint out so the two do not stack into a darker frame.
+            let old=self.theme(ctx);
+            let mut image=Arc::unwrap_or_clone(image);
+            if old.see_through(){motion::remove_tint(&mut image,old.page());}
+            let texture=ctx.load_texture("netsec-theme-wave",image,egui::TextureOptions::LINEAR);
             self.apply_theme(ctx,pending.preference);
             self.wave=Some(Wave{texture,origin:pending.origin,started:now});
         }else if now-pending.asked>0.5{
@@ -170,17 +176,17 @@ impl NetSecApp{
     }
 
     /// The theme wave: inside the growing circle the new theme is live; outside, the frozen old frame; an iridescent
-    /// ring rides the edge. Reduced motion: a 250 ms crossfade; the Modern look: a 400 ms one.
+    /// ring rides the edge. Reduced motion: a 200 ms crossfade; the Modern look: a 250 ms one.
     fn paint_wave(&mut self,ctx:&egui::Context,t:&Theme){
         let Some(wave)=&self.wave else{return};
         let now=ctx.input(|i|i.time);
         let screen=ctx.content_rect();
         let painter=ctx.layer_painter(LayerId::new(Order::Foreground,egui::Id::unique("netsec-theme-wave")));
-        if !t.motion||t.see_through(){
+        if !t.moves()||t.see_through(){
             let p=((now-wave.started)/if t.motion{MODERN_THEME_FADE}else{WAVE_FADE}) as f32;
             if p>=1.0{self.wave=None;return;}
             let mut mesh=egui::Mesh::with_texture(wave.texture.id());
-            mesh.add_rect_with_uv(screen,egui::Rect::from_min_max(Pos2::ZERO,Pos2::new(1.0,1.0)),Color32::WHITE.gamma_multiply(1.0-p));
+            mesh.add_rect_with_uv(screen,egui::Rect::from_min_max(Pos2::ZERO,Pos2::new(1.0,1.0)),Color32::WHITE.gamma_multiply(1.0-motion::ease_ui(p)));
             painter.add(egui::Shape::mesh(mesh));ctx.request_repaint();return;
         }
         let p=((now-wave.started)/WAVE) as f32;
@@ -194,16 +200,14 @@ impl NetSecApp{
     }
 
     /// Begins navigation. The current frame is captured first; the switch happens when it arrives, and the capture
-    /// becomes the outgoing page (it drifts away, or with reduced motion simply fades).
+    /// becomes the outgoing page (it fades and diffuses in place, or with reduced motion simply fades).
     fn navigate(&mut self,ctx:&egui::Context,go:Go,_t:&Theme){
         if go.page==self.page&&self.pending_page.is_none(){
             if go.input.is_some(){self.switch_page(ctx,go);}else{self.to_top=true;}
             return;
         }
-        let from=self.pending_page.as_ref().map_or(self.page,|p|p.go.page);
-        self.dir=if chrome::nav_index(go.page)>=chrome::nav_index(from){1.0}else{-1.0};
-        // A newer navigation finishes the running transition first.
-        self.outgoing=None;
+        // A newer navigation during a transition keeps the old outgoing page on screen until the new capture arrives:
+        // that capture holds it, partly faded, so the hand-over is seamless instead of a one-frame cut.
         // Reduced motion still crossfades (web: the old page fades over 160 ms), so it captures the frame too.
         let shot=Some(shot_slot(ctx));
         self.pending_page=Some(PendingPage{go,shot,asked:ctx.input(|i|i.time)});
@@ -228,15 +232,17 @@ impl NetSecApp{
             drop(image);
             let levels=pyramid.levels.into_iter().enumerate()
                 .map(|(k,(level,uv))|(ctx.load_texture(format!("netsec-page-out-{k}"),level,egui::TextureOptions::LINEAR),uv)).collect();
-            let still=t.behind.then(||theme::glass_blur(t.glass));
-            self.outgoing=Some(Outgoing{levels,crop:pyramid.rect,started:now,dir:self.dir,fade,still});
+            // Any part of the frame that holds the blurred capture of the desktop caps the diffusion (blurring it further
+            // would visibly change the background under the page).
+            let cap=(self.drawn_behind&&t.clear>=1.0).then(||theme::glass_blur(t.glass));
+            self.outgoing=Some(Outgoing{levels,crop:pyramid.rect,started:now,fade,cap});
         }
         self.switch_page(ctx,go);
     }
 
-    /// The outgoing page (painted under the new one): drifts 16 then 52 points opposite to travel, swells and then
-    /// shrinks slightly (x 1 → 1.012 → .985, y 1 → 1 → .992), blurs σ 0 → 6 → 18 points and fades over 550 ms. The
-    /// blur crossfades the two pyramid levels around σ, so it softens smoothly instead of splitting into copies.
+    /// The outgoing page (painted under the new one): it fades and diffuses in place (σ 0 → 10 points) over 220 ms on
+    /// the UI ease-out, so it starts leaving the moment the user clicks. It never moves, so nothing blurs in motion. The
+    /// diffusion crossfades the two pyramid levels around σ, so it softens smoothly instead of splitting into copies.
     fn outgoing_shapes(&mut self,ctx:&egui::Context)->egui::Shape{
         let Some(out)=&self.outgoing else{return egui::Shape::Noop};
         let now=ctx.input(|i|i.time);
@@ -245,27 +251,16 @@ impl NetSecApp{
             mesh.add_rect_with_uv(rect,egui::Rect::from_min_max(Pos2::ZERO,uv.to_pos2()),Color32::WHITE.gamma_multiply(alpha));
             egui::Shape::mesh(mesh)
         };
-        if out.fade{
-            let p=((now-out.started)/FADE_OUT) as f32;
-            if p>=1.0{self.outgoing=None;return egui::Shape::Noop;}
-            ctx.request_repaint();
-            return quad(out.crop,&out.levels[0],1.0-p);
-        }
-        let p=((now-out.started)/PAGE_OUT) as f32;
+        let p=((now-out.started)/if out.fade{FADE_OUT}else{PAGE_OUT}) as f32;
         if p>=1.0{self.outgoing=None;return egui::Shape::Noop;}
         ctx.request_repaint();
-        let ease=motion::ease_in;
-        let opacity=motion::kf(p,&[(0.0,1.0),(1.0,0.0)],ease)*(1.0-self.veil);
-        let blur=motion::kf(p,&[(0.0,0.0),(0.45,6.0),(1.0,18.0)],ease).min(out.still.unwrap_or(f32::INFINITY));
-        let moves=if out.still.is_some(){0.0}else{1.0};
-        let x=motion::kf(p,&[(0.0,0.0),(0.45,-16.0),(1.0,-52.0)],ease)*out.dir*moves;
-        let scale=egui::vec2(motion::kf(p,&[(0.0,1.0),(0.45,1.012),(1.0,0.985)],ease),motion::kf(p,&[(0.0,1.0),(0.45,1.0),(1.0,0.992)],ease));
-        let scale=egui::Vec2::splat(1.0)+(scale-egui::Vec2::splat(1.0))*moves;
-        let rect=egui::Rect::from_center_size(out.crop.center()+egui::vec2(x,0.0),out.crop.size()*scale);
+        let e=motion::ease_ui(p);
+        if out.fade{return quad(out.crop,&out.levels[0],1.0-e);}
+        let blur=(motion::tokens::PAGE_BLUR*e).min(out.cap.unwrap_or(f32::INFINITY));
         let (lower,upper,share)=motion::blur_levels(blur*ctx.pixels_per_point(),out.levels.len()-1);
-        let (a_lower,a_upper)=motion::blur_alphas(opacity,share);
-        let mut shapes=vec![quad(rect,&out.levels[lower],a_lower)];
-        if upper!=lower&&a_upper>0.0{shapes.push(quad(rect,&out.levels[upper],a_upper));}
+        let (a_lower,a_upper)=motion::blur_alphas(1.0-e,share);
+        let mut shapes=vec![quad(out.crop,&out.levels[lower],a_lower)];
+        if upper!=lower&&a_upper>0.0{shapes.push(quad(out.crop,&out.levels[upper],a_upper));}
         egui::Shape::Vec(shapes)
     }
 
@@ -425,7 +420,7 @@ impl eframe::App for NetSecApp{
             // The scripted performance run owns the pointer and the wheel.
             if let Some(perf)=&mut self.perf{perf.input(raw_input);}
         }
-        if self.wave.is_some()&&self.theme(ctx).motion{
+        if self.wave.is_some()&&{let t=self.theme(ctx);t.moves()&&!t.see_through()}{
             let below=ctx.content_rect().top()+chrome::TITLE_BAR;
             raw_input.events.retain(|e|!wave_swallows(e,below));
         }
@@ -472,7 +467,7 @@ impl eframe::App for NetSecApp{
         egui::Panel::top("title-bar").exact_size(chrome::TITLE_BAR).resizable(false).show_separator_line(false).frame(Frame::NONE).show(ui,|ui|chrome::title_bar(ui,&t));
         self.lap(1);
         if ready&&forced.is_none(){self.workspace(ui,&t);}else{self.boot_screen(ui,&t,forced);}
-        if self.exit!=Exit::None{self.exit_dialog(&ctx,&t);}
+        if self.exit!=Exit::None||self.exit_leaving.is_some(){self.exit_dialog(&ctx,&t);}
         self.lap(3);
         let outgoing=self.outgoing_shapes(&ctx);
         ctx.layer_painter(LayerId::background()).set(out_slot,outgoing);
@@ -517,7 +512,7 @@ impl NetSecApp{
             crate::devshots::PerfCommand::Go(page)=>self.navigate(ctx,Go::to(page),&t),
             crate::devshots::PerfCommand::Theme=>{
                 let screen=ctx.content_rect();
-                let side=if screen.width()>=1500.0{64.0}else{48.0};
+                let side=theme::space::page_side(screen.width());
                 let origin=Pos2::new(screen.right()-side-19.0,screen.top()+chrome::TITLE_BAR+chrome::HEADER/2.0-self.scroll_y.clamp(0.0,chrome::TUCK));
                 let next=if t.dark{prefs::Theme::Light}else{prefs::Theme::Dark};
                 self.request_theme(ctx,next,origin,&t);
@@ -566,7 +561,7 @@ impl NetSecApp{
                         crate::devshots::Motion::Theme=>{
                             // The theme button's centre (header right edge, inside the side margin).
                             let screen=ctx.content_rect();
-                            let side=if screen.width()>=1500.0{64.0}else{48.0};
+                            let side=theme::space::page_side(screen.width());
                             let origin=Pos2::new(screen.right()-side-19.0,screen.top()+chrome::TITLE_BAR+chrome::HEADER/2.0);
                             self.request_theme(ctx,prefs::Theme::Dark,origin,&t);
                         }
@@ -591,19 +586,23 @@ impl NetSecApp{
         let mut go:Option<Go>=None;let mut theme_to:Option<(prefs::Theme,Pos2)>=None;
         let bridge=self.bridge.clone().expect("workspace needs the runtime");
         let mut refresh=false;let focused=ctx.input(|i|i.viewport().focused.unwrap_or(true));
-        // The incoming page: 80 ms hidden, then opacity 0 / .85 / 1, sliding in 72 points from the travel side and
-        // settling from 1.015 scale. Reduced motion: a 200 ms fade.
+        // The incoming page: 40 ms hidden, then it pops in place over 240 ms on the UI ease-out: opacity 0 to 1 and
+        // scale .985 to 1 about the visible viewport's centre. It takes the same place the old page leaves from, so the
+        // two never travel. Reduced motion: a 200 ms fade; power saver: the fade without the scale.
         let since=(now-self.entered) as f32;
-        // The first entrance after the boot screen is gentler: longer, rising from below instead of sliding sideways.
+        // The first entrance after the boot screen is gentler (owner, 16 Dec): longer, rising 18 points from below.
         let first=self.first_entry&&t.motion;
         let (delay,length)=if first{(ARRIVE_DELAY,ARRIVE_IN)}else{(PAGE_DELAY,PAGE_IN)};
         if first&&since>=(delay+length) as f32{self.first_entry=false;}
-        let travel=|v:f32|if first{Vec2::new(0.0,0.25*v)}else{Vec2::new(v*self.dir,0.0)};
-        let (opacity,offset,scale,haze)=if !t.motion{((since/FADE_IN as f32).clamp(0.0,1.0),Vec2::ZERO,1.0,0.0)}else{
+        let moves=t.moves();
+        let (opacity,offset,scale)=if !t.motion{(motion::ease_ui(since/FADE_IN as f32),Vec2::ZERO,1.0)}else{
             let q=((since-delay as f32)/length as f32).clamp(0.0,1.0);
-            if since<delay as f32{(0.0,travel(72.0),1.015,22.0)}else{
+            if first{
                 let e=motion::ease_soft;
-                (motion::kf(q,&[(0.0,0.0),(0.5,0.85),(1.0,1.0)],e),travel(motion::kf(q,&[(0.0,72.0),(1.0,0.0)],e)),motion::kf(q,&[(0.0,1.015),(1.0,1.0)],e),motion::kf(q,&[(0.0,22.0),(0.5,5.0),(1.0,0.0)],e))
+                (motion::kf(q,&[(0.0,0.0),(0.5,0.85),(1.0,1.0)],e),Vec2::new(0.0,if moves{18.0*(1.0-e(q))}else{0.0}),1.0)
+            }else{
+                let e=motion::ease_ui(q);
+                (e,Vec2::ZERO,if moves{PAGE_FROM+(1.0-PAGE_FROM)*e}else{1.0})
             }
         };
         // The header fades in with the first entrance; afterwards it stays put while pages change under it.
@@ -623,13 +622,12 @@ impl NetSecApp{
             else if let Some(offset)=self.wheel_to.take(){area=area.vertical_scroll_offset(offset);}
             let output=area.show(ui,|ui|{
                 ui.add_space(chrome::HEADER);
-                let side=if screen.width()>=1500.0{64}else{48};
-                Frame::new().inner_margin(Margin{left:side,right:side,..theme::PAGE_MARGIN}).show(ui,|ui|{
-                    let width=ui.available_width().min(theme::MAX_WIDTH);
+                Frame::new().inner_margin(theme::page_margin(screen.width())).show(ui,|ui|{
+                    let width=ui.available_width().min(theme::space::MAX_WIDTH);
                     ui.vertical_centered(|ui|{
                         ui.set_max_width(width);
                         ui.with_layout(Layout::top_down(Align::Min),|ui|{
-                            motion::shifted_scaled(ui,opacity,offset,scale,|ui|{
+                            motion::shifted_scaled_about(ui,page_clip.center(),opacity,offset,scale,|ui|{
                                 if !self.catalog_error.is_empty(){
                                     widgets::notice(ui,t,Tone::Negative,&format!("The analysis runtime did not answer: {}",self.catalog_error));
                                     if widgets::secondary(ui,t,"Reconnect",true).clicked(){refresh=true;}
@@ -670,11 +668,6 @@ impl NetSecApp{
             }else{self.wheel.stop();self.wheel_to=None;}
             motion::set_scroll(&ctx,motion::Scroll{offset:self.scroll_y,max,viewport:output.inner_rect.intersect(page_clip)});
         });
-        // The haze standing in for the incoming page's blur: a sheet of the page colour over what lies behind the new
-        // page. In the Modern look that sheet would also hide the desktop, so the outgoing page fades by as much instead.
-        let veil=if haze>0.05{(0.85*haze/22.0).min(0.85)}else{0.0};
-        self.veil=if t.see_through(){veil}else{0.0};
-        if veil>0.0&&!t.see_through(){ctx.layer_painter(LayerId::background()).rect_filled(page_clip,0.0,t.page().gamma_multiply(veil));}
         self.lap(2);
         let shown=self.pending_page.as_ref().map_or(self.page,|p|p.go.page);
         let busy=self.pending_page.is_some()||self.outgoing.is_some();
@@ -706,9 +699,9 @@ impl NetSecApp{
             self.ring=if t.motion{motion::ease_toward(self.ring,target,ctx.input(|i|i.stable_dt).min(0.05))}else{target};
             self.ring
         };
-        // Leaving (see `ARRIVE_*`): after the hold, the column fades and lifts away.
+        // Leaving (see `ARRIVE_*`): after the hold, the column fades and diffuses where it is.
         let now=ctx.input(|i|i.time);
-        let leave=self.outro.map_or(0.0,|began|motion::ease_in((((now-began-ARRIVE_HOLD)/ARRIVE_OUT) as f32).clamp(0.0,1.0)));
+        let leave=self.outro.map_or(0.0,|began|motion::ease_ui((((now-began-ARRIVE_HOLD)/ARRIVE_OUT) as f32).clamp(0.0,1.0)));
         let elapsed=self.started.elapsed().as_secs_f64();
         let mut action:Option<&str>=None;
         egui::CentralPanel::default().frame(Frame::NONE).show(ui,|ui|{
@@ -720,7 +713,8 @@ impl NetSecApp{
                 ui.vertical_centered(|ui|{
                     ui.set_max_width(560.0);ui.add_space(((ui.available_height()-last)*0.5).clamp(20.0,220.0));
                     let start=ui.cursor().top();
-                    motion::shifted_scaled(ui,1.0-leave,Vec2::new(0.0,-14.0*leave),1.0-0.01*leave,|ui|{
+                    let (layer,first_shape)=(ui.layer_id(),motion::next_shape(&ctx,ui.layer_id()));
+                    ui.scope(|ui|{
                     let (rect,_)=ui.allocate_exact_size(Vec2::new(260.0,244.0),egui::Sense::hover());
                     let center=rect.center_top()+Vec2::new(0.0,116.0);
                     let painter=ui.painter_at(rect.expand(8.0));
@@ -757,6 +751,7 @@ impl NetSecApp{
                         ui.label(theme::small(format!("Tip: {tip}"),t));
                     }
                     });
+                    if leave>0.0{motion::diffuse_since(&ctx,layer,first_shape,ARRIVE_DIFFUSE*leave,1.0-leave);}
                     let used=ui.cursor().top()-start;
                     ui.data_mut(|d|d.insert_temp(height_id,used));
                 });
@@ -778,30 +773,74 @@ impl NetSecApp{
         if t.motion&&failed.is_none(){if t.saver{ctx.request_repaint_after(Duration::from_millis(16));}else{ctx.request_repaint();}}
     }
 
+    /// The exit dialog. It pops in from the centre (scale .96 to 1 and fade, on a critically damped 0.25 s spring, with
+    /// its backdrop fading in alongside) and, on "Keep working", Escape or a backdrop click, fades and diffuses out in
+    /// place over 0.18 s with the backdrop fading with it, instead of vanishing in one frame. Reduced motion: fades only.
     fn exit_dialog(&mut self,ctx:&egui::Context,t:&Theme){
+        use motion::tokens::{MODAL_IN,MODAL_OUT,MODAL_DIFFUSE,POP_FROM};
+        let id=egui::Id::unique("netsec-exit-dialog");
+        let now=ctx.input(|i|i.time);
         let closing=self.exit==Exit::Closing;let downloading=self.downloading();
-        let mut choice=None;
-        let frame=Frame::new().fill(t.p.popup).stroke(Stroke::new(1.0,t.p.glass_line)).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(30))
-            .shadow(egui::Shadow{offset:[0,18],blur:44,spread:0,color:Color32::from_black_alpha(if t.dark{140}else{50})});
-        let modal=egui::Modal::new(egui::Id::unique("netsec-exit-dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(if t.dark{150}else{90})).show(ctx,|ui|{
-            ui.set_width(420.0);
-            if closing{
-                ui.label(theme::title("Wrapping up.",size::H2));
-                ui.label(theme::muted("Stopping monitoring and closing the local analysis runtime.",t));
-                ui.add(egui::Spinner::new());
-                return;
+        if self.exit!=Exit::None{
+            if let Some(at)=self.exit_leaving.take(){
+                // Asked again while leaving: it pops back from where it is.
+                let shown=1.0-motion::ease_ui((((now-at)/MODAL_OUT as f64) as f32).min(1.0));
+                ctx.data_mut(|d|d.insert_temp(id.with("pop"),motion::Spring::new(shown)));
             }
-            ui.label(theme::title("Close NetSec?",size::H2));
-            let text=if downloading{"Closing NetSec pauses the language pack download. It continues from where it stopped the next time you open NetSec."}
-                else{"Export anything you want to keep. Closing stops monitoring and closes the local analysis runtime; results live only in this session."};
-            ui.label(theme::muted(text,t));ui.add_space(10.0);
-            ui.horizontal(|ui|{
-                if widgets::secondary(ui,t,"Keep working",true).clicked(){choice=Some(false);}
-                if widgets::primary(ui,t,"Exit NetSec",true).clicked(){choice=Some(true);}
-            });
+        }
+        let leaving=self.exit_leaving;
+        // x: 0 hidden, 1 shown.
+        let x=match leaving{
+            Some(at)=>{
+                let p=((now-at)/MODAL_OUT as f64) as f32;
+                if p>=1.0{self.exit_leaving=None;ctx.data_mut(|d|d.remove::<motion::Spring>(id.with("pop")));return;}
+                ctx.request_repaint();
+                1.0-motion::ease_ui(p)
+            }
+            None=>motion::spring_to(ctx,id.with("pop"),0.0,1.0,MODAL_IN,!t.motion),
+        };
+        let mut choice=None;
+        let frame=Frame::new().fill(t.p.popup).stroke(Stroke::new(1.0,t.p.glass_line)).corner_radius(theme::radius::cr(theme::radius::BOX))
+            .inner_margin(Margin::same((theme::space::DIALOG-1.0) as i8))
+            .shadow(egui::Shadow{offset:[0,18],blur:44,spread:0,color:Color32::from_black_alpha(if t.dark{140}else{50})});
+        let backdrop=Color32::from_black_alpha(((if t.dark{150.0}else{90.0})*x).round() as u8);
+        let area=egui::Modal::default_area(id).fade_in(false).interactable(leaving.is_none());
+        let modal=egui::Modal::new(id).area(area).frame(Frame::NONE).backdrop_color(backdrop).show(ctx,|ui|{
+            let (layer,start)=(ui.layer_id(),motion::next_shape(ctx,ui.layer_id()));
+            if leaving.is_none(){ui.multiply_opacity(x);}
+            let card=frame.show(ui,|ui|{
+                ui.set_width(420.0);
+                if closing{
+                    ui.label(theme::title("Wrapping up.",size::H2));
+                    ui.label(theme::muted("Stopping monitoring and closing the local analysis runtime.",t));
+                    ui.add(egui::Spinner::new());
+                    return;
+                }
+                ui.label(theme::title("Close NetSec?",size::H2));
+                let text=if downloading{"Closing NetSec pauses the language pack download. It continues from where it stopped the next time you open NetSec."}
+                    else{"Export anything you want to keep. Closing stops monitoring and closes the local analysis runtime; results live only in this session."};
+                ui.label(theme::muted(text,t));ui.add_space(theme::space::S);
+                ui.horizontal(|ui|{
+                    ui.spacing_mut().item_spacing.x=theme::space::M;
+                    if widgets::secondary(ui,t,"Keep working",true).clicked(){choice=Some(false);}
+                    if widgets::primary(ui,t,"Exit NetSec",true).clicked(){choice=Some(true);}
+                });
+            }).response.rect;
+            if leaving.is_some(){
+                // Exit: in place (no scale), fading and diffusing (reduced motion: fading only).
+                motion::diffuse_since(ctx,layer,start,if t.motion{MODAL_DIFFUSE*(1.0-x)}else{0.0},x);
+            }else if t.moves(){
+                // Enter: a pop from the centre (the dialog is not anchored to a control).
+                motion::scale_since(ctx,layer,start,card.center(),POP_FROM+(1.0-POP_FROM)*x);
+            }
         });
+        if leaving.is_some(){return;}
         if !closing&&(modal.should_close()||ctx.input(|i|i.key_pressed(egui::Key::Escape))){choice=choice.or(Some(false));}
-        match choice{Some(true)=>self.begin_closing(ctx),Some(false)=>self.exit=Exit::None,None=>{}}
+        match choice{
+            Some(true)=>self.begin_closing(ctx),
+            Some(false)=>{self.exit=Exit::None;self.exit_leaving=Some(now);ctx.request_repaint();}
+            None=>{}
+        }
         let _=self.page_busy();
     }
 }

@@ -1,5 +1,5 @@
 //! NetSec's look: the "Graphite & Iris" glass palette of the web build, Inter type (bundled), and egui styling.
-use egui::{Color32,CornerRadius,FontData,FontDefinitions,FontFamily,FontId,Margin,RichText,Shadow,Stroke,TextStyle,ThemePreference};
+use egui::{Color32,FontData,FontDefinitions,FontFamily,FontId,Margin,RichText,Shadow,Stroke,TextStyle,ThemePreference};
 use std::sync::Arc;
 pub use crate::prefs::GLASS_DEFAULT;
 
@@ -7,6 +7,9 @@ pub use crate::prefs::GLASS_DEFAULT;
 pub struct Palette{
     pub bg:Color32,pub surface:Color32,pub raised:Color32,pub line:Color32,
     pub ink:Color32,pub muted:Color32,pub quiet:Color32,
+    /// Placeholder text (egui 0.38 paints every TextEdit hint in `weak_text_color`), and the strength of resting nav
+    /// labels: placeholders and resting tabs are states, not body text, so they stay distinct when body text is black.
+    pub placeholder:Color32,pub rest:f32,
     pub accent:Color32,pub on_accent:Color32,pub accent_soft:Color32,
     pub teal:Color32,pub violet:Color32,pub positive:Color32,pub negative:Color32,
     pub warning:Color32,pub warning_bg:Color32,pub danger_bg:Color32,
@@ -46,7 +49,7 @@ pub const PRIMARY_HOVER:[(f32,Color32);3]=[(0.0,hex(0x7379dd)),(0.26,hex(0x4c54d
 
 impl Palette{
     pub const LIGHT:Palette=Palette{bg:hex(0xeceef4),surface:hex(0xf7f8fb),raised:hex(0xffffff),line:rgba(0x141828,0.09),
-        ink:hex(0x14161d),muted:hex(0x5a6072),quiet:hex(0x5e6476),accent:hex(0x4c54d4),on_accent:hex(0xffffff),accent_soft:hex(0xe2e4fb),
+        ink:hex(0x14161d),muted:hex(0x5a6072),quiet:hex(0x5e6476),placeholder:hex(0x5a6072),rest:0.74,accent:hex(0x4c54d4),on_accent:hex(0xffffff),accent_soft:hex(0xe2e4fb),
         teal:hex(0x2a9d93),violet:hex(0x7a5cf0),positive:hex(0x35744f),negative:hex(0xad4933),warning:hex(0x8a5a12),warning_bg:hex(0xfff2ea),danger_bg:hex(0xfbe9e4),
         glass:rgba(0xffffff,0.46),glass_strong:rgba(0xffffff,0.60),glass_solid:rgba(0xf9fafd,0.92),panel:rgba(0xffffff,0.46),sheen:rgba(0xffffff,0.40),sheen_end:0.42,
         tint:rgba(0xffffff,0.36),tint_hover:rgba(0xffffff,0.58),
@@ -60,7 +63,7 @@ impl Palette{
         orb_iris:rgba(0x5c66f0,0.30),orb_teal:rgba(0x3cbeaf,0.22),orb_violet:rgba(0xaa78f0,0.22),dot:rgba(0x181c2c,0.17),dot_hot:rgba(0x4c54d4,0.80),
         field:rgba(0xffffff,0.36),popup:rgba(0xf9fafd,0.97)};
     pub const DARK:Palette=Palette{bg:hex(0x0a0c11),surface:hex(0x11141b),raised:hex(0x171b24),line:rgba(0xffffff,0.08),
-        ink:hex(0xe8eaf1),muted:hex(0x9da3b4),quiet:hex(0x8b91a3),accent:hex(0x9ea5ff),on_accent:hex(0x0a0c11),accent_soft:hex(0x1d2140),
+        ink:hex(0xe8eaf1),muted:hex(0x9da3b4),quiet:hex(0x8b91a3),placeholder:hex(0x9da3b4),rest:0.74,accent:hex(0x9ea5ff),on_accent:hex(0x0a0c11),accent_soft:hex(0x1d2140),
         teal:hex(0x5fd3c6),violet:hex(0xb49bff),positive:hex(0x73b68c),negative:hex(0xf08067),warning:hex(0xf0b45e),warning_bg:hex(0x27160a),danger_bg:hex(0x2c1713),
         glass:rgba(0x1c202c,0.42),glass_strong:rgba(0x181c27,0.58),glass_solid:rgba(0x141720,0.94),panel:rgba(0x141824,0.44),sheen:rgba(0xffffff,0.075),sheen_end:0.40,
         tint:rgba(0xffffff,0.035),tint_hover:rgba(0xffffff,0.07),
@@ -78,14 +81,18 @@ impl Palette{
     /// case (white behind the dark theme, black behind the light one; `contrast_ok_over_any_desktop`). The aurora is
     /// kept at 60 % and the dot field is dropped; the glass keeps its alpha. Light's page is a slightly deeper grey than
     /// Legacy's, and lets a little more through, so the desktop behind is not washed out (owner, 16 Dec).
-    pub const MODERN_LIGHT:Palette=Palette{bg:hex(0xe1e4ea),muted:hex(0x363a46),quiet:hex(0x363a45),accent:hex(0x2e3486),
+    /// Running text is pure black (owner, 16 Dec: "normal text should be black"); headings keep their own colours and
+    /// the accent and status colours stay. Hierarchy comes from size and weight. Only placeholders stay grey (a state),
+    /// and ink, muted and quiet are set here so that a later Legacy edit cannot change Modern.
+    pub const MODERN_LIGHT:Palette=Palette{bg:hex(0xe1e4ea),ink:hex(0x000000),muted:hex(0x000000),quiet:hex(0x000000),
+        placeholder:hex(0x363a46),rest:1.0,accent:hex(0x2e3486),
         positive:hex(0x1f4630),negative:hex(0x672b1f),warning:hex(0x55370a),
         orb_iris:rgba(0x5c66f0,0.18),orb_teal:rgba(0x3cbeaf,0.13),orb_violet:rgba(0xaa78f0,0.13),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
         ..Palette::LIGHT};
     /// Modern dark is titanium grey-black (owner, 16 Dec) instead of Legacy's blue-black: neutral page, surfaces, glass
     /// and popups, and a faint silver sheen in place of the iris and violet aurora. The iris accent stays.
     pub const MODERN_DARK:Palette=Palette{bg:hex(0x131416),surface:hex(0x1c1d1f),raised:hex(0x232427),
-        ink:hex(0xebecee),muted:hex(0xc3c5c9),quiet:hex(0xc2c4c8),accent:hex(0xbdc1ff),on_accent:hex(0x131416),
+        ink:hex(0xebecee),muted:hex(0xc3c5c9),quiet:hex(0xc2c4c8),placeholder:hex(0xc3c5c9),accent:hex(0xbdc1ff),on_accent:hex(0x131416),
         positive:hex(0x9fd2b2),negative:hex(0xf9b7a8),warning:hex(0xf5c072),
         glass:rgba(0x242528,0.42),glass_strong:rgba(0x1f2023,0.58),glass_solid:rgba(0x1b1c1f,0.94),panel:rgba(0x1d1e21,0.44),
         lens:rgba(0xd4d6d9,0.11),lens_moving:rgba(0xd4d6d9,0.14),nav_busy:rgba(0x1b1c1f,0.78),popup:rgba(0x1b1c1f,0.97),
@@ -146,9 +153,61 @@ impl Theme{
     pub fn page(&self)->Color32{page(self.dark,self.clear,self.glass)}
     /// Ambient motion (orb drift, parallax): only with motion allowed and not on battery.
     pub fn ambient(&self)->bool{self.motion&&!self.saver}
-    /// Seconds for a hover/press tween, or zero when motion is reduced.
-    pub fn tween(&self,seconds:f32)->f32{if self.motion{seconds}else{0.0}}
+    /// Movement (offsets, scales, slides, lifts): only with motion allowed and not on battery. Without it, changes
+    /// still cross-fade (`tween`), so feedback stays visible but nothing travels.
+    pub fn moves(&self)->bool{self.motion&&!self.saver}
+    /// Seconds for an opacity or colour tween: as asked with motion allowed, at most 0.15 s when motion is reduced
+    /// (reduced motion means gentler, not none).
+    pub fn tween(&self,seconds:f32)->f32{if self.motion{seconds}else{seconds.min(0.15)}}
 }
+
+/// Corner radii. Every box has the window's shape (Windows 11 rounds windows to 8 px), nothing is rounder than the
+/// box that holds it, and where a shape sits closer to its container's edge than the container's radius, it is
+/// concentric with it (inner radius = outer radius - inset).
+pub mod radius{
+    /// The Windows 11 window corner (DWMWCP_ROUND, platform.rs).
+    pub const WINDOW:f32=8.0;
+    /// Every box: cards, panels, insets, soft blocks, notices, dialogs, popups and tooltips.
+    pub const BOX:f32=WINDOW;
+    /// Every rectangular control (buttons, fields, selects, tags), and the floor for nested shapes.
+    pub const CONTROL:f32=4.0;
+    /// A capsule of height `h`.
+    pub const fn pill(h:f32)->f32{h*0.5}
+    /// The radius concentric with `outer` at `inset` from its edge, never below `CONTROL`.
+    pub fn nested(outer:f32,inset:f32)->f32{(outer-inset).max(CONTROL)}
+    /// `r` as egui's corner radius.
+    pub fn cr(r:f32)->egui::CornerRadius{egui::CornerRadius::same(r.round().clamp(0.0,255.0) as u8)}
+}
+
+/// Spacing on a 4-pt grid. Paddings run from a box's outer edge (border included) to its content.
+pub mod space{
+    pub const XS:f32=4.0;pub const S:f32=8.0;pub const M:f32=12.0;pub const L:f32=16.0;pub const XL:f32=24.0;pub const XXL:f32=32.0;
+    /// The page's side margin: 48, or 64 on a window at least 1500 wide (twice the gutter, or more).
+    pub fn page_side(width:f32)->f32{if width>=1500.0{64.0}else{48.0}}
+    /// The widest the content column grows.
+    pub const MAX_WIDTH:f32=1600.0;
+    /// Between sibling cards, and from the page header's rule to the first card.
+    pub const GUTTER:f32=XL;
+    /// From the last card to the footer rule.
+    pub const FOOTER_GAP:f32=XXL;
+    /// Card padding.
+    pub const CARD:f32=28.0;
+    /// Inset cards, and small inset cards.
+    pub const INSET:f32=XL;pub const INSET_S:f32=L;
+    /// Soft blocks and notices.
+    pub const BLOCK:f32=M;
+    /// Dialog padding.
+    pub const DIALOG:f32=XL;
+    /// A popup's padding around its options (border included).
+    pub const POPUP:f32=XS;
+    /// Text inset inside controls, and control heights.
+    pub const CONTROL_X:f32=L;pub const CONTROL_H:f32=48.0;pub const CONTROL_H_COMPACT:f32=40.0;
+    /// Between stacked controls.
+    pub const STACK:f32=L;
+}
+
+/// The one fade for disabled controls (Apple dims disabled labels by alpha; WCAG 1.4.3 exempts inactive controls).
+pub const DISABLED:f32=0.48;
 
 /// Type scale (about 1.25 per step for running text; the display sizes follow the web build).
 pub mod size{
@@ -235,22 +294,23 @@ fn style_for(style:&mut egui::Style,p:Palette,dark:bool){
     style.spacing.button_padding=egui::vec2(14.0,10.0);
     style.spacing.interact_size.y=36.0;
     style.spacing.combo_height=320.0;
-    style.spacing.menu_margin=Margin::same(8);
+    // 7 + the 1-px stroke = 8 from a popup's edge to its content.
+    style.spacing.menu_margin=Margin::same(7);
     style.spacing.scroll=egui::style::ScrollStyle{bar_width:8.0,floating:true,..egui::style::ScrollStyle::floating()};
     let v=&mut style.visuals;
     *v=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
     v.dark_mode=dark;
     v.panel_fill=p.bg;v.window_fill=p.popup;v.extreme_bg_color=p.tint;v.faint_bg_color=p.soft;
     v.text_edit_bg_color=Some(p.tint);
-    v.override_text_color=Some(p.ink);v.weak_text_color=Some(p.muted);
+    v.override_text_color=Some(p.ink);v.weak_text_color=Some(p.placeholder);v.disabled_alpha=DISABLED;
     v.hyperlink_color=p.accent;v.warn_fg_color=p.warning;v.error_fg_color=p.negative;
     v.selection.bg_fill=if dark{rgba(0x7882ff,0.34)}else{rgba(0x5c66f0,0.22)};v.selection.stroke=Stroke::new(1.5,p.accent);
-    v.window_corner_radius=CornerRadius::same(16);v.menu_corner_radius=CornerRadius::same(14);
+    v.window_corner_radius=radius::cr(radius::BOX);v.menu_corner_radius=radius::cr(radius::BOX);
     v.window_stroke=Stroke::new(1.0,p.glass_line);
     v.window_shadow=Shadow{offset:[0,18],blur:40,spread:0,color:p.shadow.gamma_multiply(0.5)};
     v.popup_shadow=Shadow{offset:[0,12],blur:30,spread:0,color:p.shadow.gamma_multiply(0.45)};
     v.collapsing_header_frame=false;
-    let radius=CornerRadius::same(12);
+    let radius=radius::cr(radius::CONTROL);
     let w=&mut v.widgets;
     w.noninteractive.bg_fill=p.soft;w.noninteractive.weak_bg_fill=p.soft;w.noninteractive.bg_stroke=Stroke::new(1.0,p.glass_line);
     w.noninteractive.fg_stroke=Stroke::new(1.0,p.ink);w.noninteractive.corner_radius=radius;
@@ -280,9 +340,12 @@ pub fn muted(text:impl Into<String>,t:&Theme)->RichText{RichText::new(text).size
 pub fn small(text:impl Into<String>,t:&Theme)->RichText{RichText::new(text).size(size::SMALL).color(t.p.quiet)}
 pub fn mono(text:impl Into<String>,t:&Theme)->RichText{RichText::new(text).monospace().size(12.5).color(t.p.muted)}
 
-/// Standard content margins.
-pub const PAGE_MARGIN:Margin=Margin{left:48,right:48,top:0,bottom:24};
-pub const MAX_WIDTH:f32=1600.0;
+/// The page's content margins for a window `width` wide: the side margin on both sides (shared with the header, so the
+/// wordmark, the nav and the cards keep one edge) and a gutter below the footer.
+pub fn page_margin(width:f32)->Margin{
+    let side=space::page_side(width) as i8;
+    Margin{left:side,right:side,top:0,bottom:space::GUTTER as i8}
+}
 
 /// WCAG relative-luminance contrast ratio.
 pub fn contrast(a:Color32,b:Color32)->f32{
@@ -305,7 +368,7 @@ pub fn contrast(a:Color32,b:Color32)->f32{
             let content=[p.bg,p.surface,p.raised,on(p.bg,&[p.panel,p.sheen]),on(orb,&[p.panel,p.sheen]),on(p.bg,&[p.glass]),on(orb,&[p.glass]),
                 on(p.bg,&[p.glass_strong]),on(p.bg,&[p.tint]),on(p.bg,&[p.tint_hover]),on(p.bg,&[p.panel,p.tint])];
             for bg in content{
-                for (name,fg) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet),("accent",p.accent),("positive",p.positive),("negative",p.negative)]{
+                for (name,fg) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet),("placeholder",p.placeholder),("accent",p.accent),("positive",p.positive),("negative",p.negative)]{
                     assert!(contrast(fg,bg)>=4.5,"{name} on {bg:?}: {:.2}",contrast(fg,bg));
                 }
             }
@@ -339,11 +402,12 @@ pub fn contrast(a:Color32,b:Color32)->f32{
             assert_eq!(page(dark,0.0,glass),Palette::of(dark,false).bg,"Legacy's page is its opaque page colour");
             let [r,g,b,_]=page(dark,1.0,glass).to_srgba_unmultiplied();
             assert!([(r,p.bg.r()),(g,p.bg.g()),(b,p.bg.b())].iter().all(|(x,y)|(*x as i32-*y as i32).abs()<=1),"Modern's page is its own page colour, as a tint");
-            let orb=bare.blend(p.orb_iris.gamma_multiply(0.5));
+            // The aurora at its full strength: the centre of an orb, where it is densest.
+            let orb=bare.blend(p.orb_iris);
             let content=[bare,on(bare,&[p.panel,p.sheen]),on(orb,&[p.panel,p.sheen]),on(bare,&[p.glass]),on(orb,&[p.glass]),
                 on(bare,&[p.glass_strong]),on(bare,&[p.tint]),on(bare,&[p.tint_hover]),on(bare,&[p.panel,p.tint])];
             for bg in content{
-                for (name,fg) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet),("accent",p.accent),("positive",p.positive),("negative",p.negative),("warning",p.warning)]{
+                for (name,fg) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet),("placeholder",p.placeholder),("accent",p.accent),("positive",p.positive),("negative",p.negative),("warning",p.warning)]{
                     assert!(contrast(fg,bg)>=4.5,"dark {dark} glass {glass}: {name} on {bg:?}: {:.2}",contrast(fg,bg));
                 }
             }
@@ -352,6 +416,39 @@ pub fn contrast(a:Color32,b:Color32)->f32{
                 assert!(contrast(p.ink,bg)>=4.5,"dark {dark} glass {glass}: ink on {bg:?}: {:.2}",contrast(p.ink,bg));
             }
         }
+    }
+    /// Modern light's running text is pure black (owner, 16 Dec); placeholders stay distinct from typed text; Legacy and
+    /// both dark palettes are untouched.
+    #[test]fn modern_light_text_is_black(){
+        let p=Palette::MODERN_LIGHT;
+        for (name,c) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet)]{assert_eq!(c,Color32::BLACK,"{name}");}
+        assert_eq!(p.rest,1.0,"resting nav labels are full strength");
+        assert!(contrast(p.placeholder,p.ink)>=1.5,"placeholders stay distinct from typed text: {:.2}",contrast(p.placeholder,p.ink));
+        assert_eq!((Palette::LIGHT.ink,Palette::LIGHT.muted,Palette::LIGHT.quiet),(hex(0x14161d),hex(0x5a6072),hex(0x5e6476)),"Legacy light unchanged");
+        for q in [Palette::LIGHT,Palette::DARK,Palette::MODERN_DARK]{assert_eq!(q.placeholder,q.muted);assert_eq!(q.rest,0.74);}
+        // The accent and status colours are theme colours, not running text, and stay coloured.
+        for c in [p.accent,p.positive,p.negative,p.warning]{assert_ne!(c,Color32::BLACK);}
+    }
+    /// The geometry tokens: a 4-pt grid, every box the window's shape, and the concentric pairs hold.
+    #[test]fn geometry_tokens_are_consistent(){
+        for v in [space::XS,space::S,space::M,space::L,space::XL,space::XXL,space::GUTTER,space::FOOTER_GAP,space::CARD,space::INSET,
+            space::INSET_S,space::BLOCK,space::DIALOG,space::POPUP,space::CONTROL_X,space::CONTROL_H,space::CONTROL_H_COMPACT,space::STACK,
+            radius::WINDOW,radius::BOX,radius::CONTROL]{
+            assert_eq!(v%4.0,0.0,"{v} is off the 4-pt grid");
+        }
+        assert_eq!(radius::BOX,radius::WINDOW,"every box has the window's corner");
+        assert_eq!(radius::nested(radius::BOX,space::POPUP),radius::CONTROL,"popup options are concentric with the popup");
+        assert_eq!(radius::nested(radius::WINDOW,space::XS),radius::CONTROL,"title-bar pills are concentric with the window corner");
+        assert_eq!(radius::nested(radius::BOX,space::CARD),radius::CONTROL,"a deep inset never goes below the control radius");
+        assert!(radius::CONTROL<=radius::BOX);
+        assert_eq!(space::page_side(1499.0),2.0*space::GUTTER);assert_eq!(space::page_side(1500.0),64.0);
+    }
+    /// Reduced motion keeps short cross-fades and drops movement; power saver drops movement too.
+    #[test]fn reduced_motion_fades_without_moving(){
+        let t=|motion:bool,saver:bool|Theme{dark:false,p:Palette::LIGHT,motion,saver,clear:0.0,glass:GLASS_DEFAULT,behind:false};
+        assert_eq!(t(true,false).tween(0.35),0.35);assert!(t(true,false).moves());
+        assert_eq!(t(false,false).tween(0.35),0.15);assert_eq!(t(false,false).tween(0.1),0.1);assert!(!t(false,false).moves());
+        assert!(!t(true,true).moves(),"power saver stops movement");
     }
     /// Modern's dark theme is titanium grey-black (owner, 16 Dec): its page, surfaces, glass and popups carry no blue
     /// cast, unlike Legacy's blue-black.

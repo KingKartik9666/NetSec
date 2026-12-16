@@ -2,7 +2,7 @@
 //! polls the runtime's status while it is shown; leaving the page closes the chat and stops polling but leaves a
 //! running session alone, as the React page did (closing NetSec stops it).
 use super::{Cx,chat::{ChatPanel,FOCUS_IN,Look,button,enter,inset_card,mini_tag,paragraph_text,spaced},evidence,home::{columns_gap,field_label,fill_to,page_heading,split_row}};
-use crate::{bridge::Task,logic::live::{self as logic,Adapter,Gate,Mode},platform,theme::{self,Theme,size},widgets::{self,Tone}};
+use crate::{bridge::Task,logic::live::{self as logic,Adapter,Gate,Mode},platform,theme::{self,Theme,radius,size,space},widgets::{self,Tone}};
 use egui::{RichText,Ui,Vec2};
 use netsec_runtime::service::{self,LiveStart};
 use serde_json::{Value,json};
@@ -61,8 +61,8 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
 
     // The heading ends 20 below its rule (`margin-bottom: 20px`).
     page_heading(ui,&t,"This PC / explicit observation","Live screening","Full CSV models require measurements that packet windows cannot provide.");
-    // `.native-analysis-grid`: [.85fr | 1.15fr], gap 22, then 22 to the next panel.
-    columns_gap(ui,"live-top",&[0.85,1.15],760.0,true,22.0,|i,ui,fill|{
+    // [.85fr | 1.15fr], one gutter apart, then one gutter to the next panel.
+    columns_gap(ui,"live-top",&[0.85,1.15],760.0,true,space::GUTTER,|i,ui,fill|{
         widgets::card(ui,&t,|ui|{
             // Every gap inside is the CSS one: no egui item spacing.
             ui.spacing_mut().item_spacing.y=0.0;
@@ -70,21 +70,21 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
             fill_to(ui,fill)
         })
     });
-    ui.add_space((22.0-ui.spacing().item_spacing.y).max(0.0));
+    ui.add_space((space::GUTTER-ui.spacing().item_spacing.y).max(0.0));
     widgets::card(ui,&t,|ui|{
         ui.spacing_mut().item_spacing.y=0.0;
         heading(ui,&t,"Why this window?","XAI \u{b7} on request");
         intro(ui,&t,logic::intro(selected));
-        // 22 below the intro, as under the CSV page's "Why this result?" intro; the verdict then sits 24 above the insight
-        // cards (the grid's own gap). The old Live page had neither, so the cards touched the text and each other.
-        ui.add_space(22.0);
-        if let Some(value)=selected{verdict_card(ui,&t,value);ui.add_space(24.0);}
+        // One gutter below the intro, as under the CSV page's "Why this result?" intro; the verdict then sits one gutter
+        // above the insight cards (the grid's own gap).
+        ui.add_space(space::GUTTER);
+        if let Some(value)=selected{verdict_card(ui,&t,value);ui.add_space(space::GUTTER);}
         // A merged verdict explains two classes side by side (its merge note says so): the explanations then take
         // the full width and Plain English follows below; otherwise the two panels share the row as in React.
         let merged=logic::explanations(selected).items.len()>1;
         let spare_key=ui.scope_id().with("live-plain-spare");
-        columns_gap(ui,"live-insight",&[1.0,1.0],if merged{f32::INFINITY}else{900.0},true,24.0,|i,ui,fill|{
-            inset_card(ui,&t,24,|ui|{
+        columns_gap(ui,"live-insight",&[1.0,1.0],if merged{f32::INFINITY}else{900.0},true,space::GUTTER,|i,ui,fill|{
+            inset_card(ui,&t,space::INSET,|ui|{
                 if i==0{explainable(ui,&t,selected);fill_to(ui,fill)}
                 else{
                     // The chat's transcript takes the height the row leaves below this card's content (React's flex
@@ -222,13 +222,13 @@ fn choose(ui:&mut Ui,t:&Theme,state:&mut State,status:&Value,controls:logic::Con
     help(ui,t,&logic::availability(status));
     if let Some(setup)=logic::packet_setup(&state.adapters_reply,state.mode){
         ui.add_space(12.0);
-        inset_card(ui,t,16,|ui|{
+        inset_card(ui,t,space::INSET_S,|ui|{
             ui.label(RichText::new(setup.title).family(theme::semibold()).size(13.0).line_height(Some(19.5)).color(t.p.ink));
             ui.add_space(4.0);
             help(ui,t,setup.message.as_str());
             if setup.npcap_link{
                 ui.add_space(12.0);
-                if button(ui,t,"Open Npcap setup",true,Look::SECONDARY.tall(45.0)).on_hover_text("Opens npcap.com in your browser").clicked(){*action=Some(Action::Npcap);}
+                if button(ui,t,"Open Npcap setup",true,Look::SECONDARY.on_inset()).on_hover_text("Opens npcap.com in your browser").clicked(){*action=Some(Action::Npcap);}
             }
         });
     }
@@ -244,7 +244,6 @@ fn choose(ui:&mut Ui,t:&Theme,state:&mut State,status:&Value,controls:logic::Con
     if !state.error.is_empty(){ui.add_space(12.0);widgets::notice(ui,t,Tone::Negative,&state.error);}
     ui.add_space(9.0);
     help(ui,t,"Monitoring starts only when you press Start. Features this PC lacks stay unavailable.");
-    ui.add_space(2.0);
 }
 
 /// The mode as the old list showed it: "Packet headers · requires Npcap" (the rules write ", ").
@@ -265,15 +264,15 @@ fn observations(ui:&mut Ui,t:&Theme,status:&Value){
     spaced(ui,|ui|widgets::json_details(ui,t,"live-details","Observation & capability details",&logic::details(status)));
 }
 
-/// `LiveVerdict` (`.result-item`: inset glass r 9, padding 16): the model name (15 px Bold) with its id at the right
+/// `LiveVerdict` (an inset card: the box shape, `space::INSET_S`): the model name (15 px Bold) with its id at the right
 /// (10 px upper case), the verdict (21 px Bold), the score line, the raw label, the top classes as soft chips and
 /// the provenance note. The model label and provenance note come from the SHA-pinned bundle and are drawn unfiltered.
 fn verdict_card(ui:&mut Ui,t:&Theme,value:&Value){
     let card=logic::card(value);
-    // A new window's verdict enters with `focus-in` (0.85 s), as `.result-item` does.
+    // A new window's verdict enters with `focus-in`, as a CSV result card does.
     let key=egui::Id::unique(("live-verdict",value["observation_id"].to_string(),card.model_id.as_str()));
     let now=ui.input(|i|i.time);
-    enter(ui,t,key,now,FOCUS_IN,|ui|inset_card(ui,t,16,|ui|{
+    enter(ui,t,key,now,FOCUS_IN,|ui|inset_card(ui,t,space::INSET_S,|ui|{
         split_row(ui,19.5,|ui|{ui.label(RichText::new(card.model.as_str()).family(theme::bold()).size(15.0).color(t.p.ink));},|ui|{
             // `.result-status` upper-cases the id with CSS, which leaves its accessible name alone: the id is drawn in
             // capitals and announced as written.
@@ -295,7 +294,7 @@ fn verdict_card(ui:&mut Ui,t:&Theme,value:&Value){
         if let Some(line)=line{ui.add_space(15.0);paragraph_text(ui,&line,15.0,1.5,t.p.ink);}
         if let Some(raw)=&card.raw{ui.add_space(15.0);help(ui,t,raw);}
         if !card.alternatives.is_empty(){
-            // `.result-alternatives`: soft chips (r 20, padding 5×10, 11 px), 8 apart, 12 above.
+            // The top classes: soft pills (padding 5×10, 11 px), 8 apart, 12 above.
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui|{
                 ui.spacing_mut().item_spacing=Vec2::new(8.0,8.0);
@@ -303,14 +302,13 @@ fn verdict_card(ui:&mut Ui,t:&Theme,value:&Value){
                     let text=format!("{label} \u{b7} {score}");
                     let galley=ui.painter().layout_job(egui::text::LayoutJob::single_section(text.clone(),egui::TextFormat{font_id:egui::FontId::proportional(11.0),color:t.p.ink,line_height:Some(16.5),..Default::default()}));
                     let (rect,response)=ui.allocate_exact_size(galley.size()+Vec2::new(20.0,10.0),egui::Sense::hover());
-                    ui.painter().rect_filled(rect,egui::CornerRadius::same(20),t.p.soft);
+                    ui.painter().rect_filled(rect,radius::cr(radius::pill(rect.height())),t.p.soft);
                     ui.painter().galley(rect.min+Vec2::new(10.0,5.0),galley,t.p.ink);
                     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,true,&text));
                 }
             });
         }
         if let Some(note)=&card.provenance{ui.add_space(12.0);help(ui,t,note);}
-        ui.add_space(5.0);
     }));
 }
 
@@ -332,13 +330,13 @@ fn explainable(ui:&mut Ui,t:&Theme,selected:Option<&Value>){
     if !panel.margins.is_empty(){ui.add_space(18.0);facts(ui,t,"live-merge-margins",&panel.margins);}
     ui.add_space(18.0);
     let items=&panel.items;
-    // `.native-insight-grid` of `.result-item` cards: gap 24, stretched to the row's height (a grid row); each enters
+    // Result cards one gutter apart, stretched to the row's height (a grid row); each enters
     // with `focus-in` for a new window.
     let window=selected.map(|value|value["observation_id"].to_string()).unwrap_or_default();
     let now=ui.input(|i|i.time);
-    columns_gap(ui,"live-xai-pair",&vec![1.0;items.len()],820.0,true,24.0,|i,ui,fill|{
+    columns_gap(ui,"live-xai-pair",&vec![1.0;items.len()],820.0,true,space::GUTTER,|i,ui,fill|{
         enter(ui,t,egui::Id::unique(("live-xai-card",window.as_str(),i)),now,FOCUS_IN,|ui|{
-            inset_card(ui,t,16,|ui|{spaced(ui,|ui|evidence::explanation_view(ui,&format!("live-xai-{i}"),&items[i],t));fill_to(ui,fill)})
+            inset_card(ui,t,space::INSET_S,|ui|{spaced(ui,|ui|evidence::explanation_view(ui,&format!("live-xai-{i}"),&items[i],t));fill_to(ui,fill)})
         })
     });
 }
@@ -348,12 +346,12 @@ fn plain_english(ui:&mut Ui,t:&Theme,state:&mut State,selected:Option<&Value>,cx
     ui.add_space(15.0);
     paragraph_text(ui,"A local language model explains the selected window in plain English, using only its evidence. Each sentence is checked before it is shown. On a CPU, answers take longer.",15.0,1.5,t.p.ink);
     let opening=state.chat.opening();
-    // Full-width buttons, 45 tall, 15 apart (`.insight-card > .primary-button`, `> .secondary-button`).
+    // Full-width buttons at the control height, `space::STACK` apart.
     let width=ui.available_width();
     ui.add_space(30.0);
-    if button(ui,t,"Explain this window in English",logic::explain_enabled(selected,opening,FAILED),Look::PRIMARY.wide(width).tall(46.0).arrow()).clicked(){*action=Some(Action::Explain);}
-    ui.add_space(15.0);
-    if button(ui,t,logic::discuss_label(opening,state.chat.is_open()),logic::discuss_enabled(selected,opening,FAILED),Look::SECONDARY.wide(width).tall(46.0)).clicked(){*action=Some(Action::Discuss);}
+    if button(ui,t,"Explain this window in English",logic::explain_enabled(selected,opening,FAILED),Look::PRIMARY.wide(width).arrow().on_inset()).clicked(){*action=Some(Action::Explain);}
+    ui.add_space(space::STACK);
+    if button(ui,t,logic::discuss_label(opening,state.chat.is_open()),logic::discuss_enabled(selected,opening,FAILED),Look::SECONDARY.wide(width)).clicked(){*action=Some(Action::Discuss);}
     if !state.chat.error().is_empty(){ui.add_space(12.0);widgets::notice(ui,t,Tone::Negative,state.chat.error());}
     state.chat.show_filling(ui,cx,spare);
 }

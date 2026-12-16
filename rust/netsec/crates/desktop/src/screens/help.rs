@@ -1,21 +1,19 @@
 //! Help (port of `Help.tsx`): what each result means, what it can explain and what to check next.
 //!
-//! Layout follows the web build's `.help-grid` exactly: two columns 22 apart (one below a 900-wide window), glass
+//! Layout follows the web build's `.help-grid`: two columns one gutter apart (one below a 900-wide window), glass
 //! panels with padding 28 whose rows end on one line, h2 24 px Bold, paragraphs and method descriptions 13 px muted
 //! with line-height 1.9, method names 13 px Bold ink. CSS has no item spacing, so the page sets egui's vertical item
 //! spacing to zero and adds every gap from the stylesheet (collapsed block margins).
 use super::{Cx,home::{columns_gap,fill_to,page_heading}};
-use crate::{theme::{self,Theme},widgets};
+use crate::{theme::{self,Theme,space},widgets};
 use egui::{Galley,Rect,RichText,Ui};
 use std::sync::Arc;
 
 #[derive(Default)]
 pub struct State;
 
-/// The grid gap (web `.help-grid{gap:22px}`), between columns and rows.
-pub(super) const GAP:f32=22.0;
-/// The grid's bottom margin (web `.help-grid{margin-bottom:30px}`), kept above the footer's rule.
-const GRID_MARGIN:f32=30.0;
+/// The grid gap, between columns and rows: the page gutter.
+pub(super) const GAP:f32=space::GUTTER;
 /// Below this content width the grid stacks (the web build's 900-px window breakpoint, less the side margins).
 pub(super) const STACK_BELOW:f32=805.0;
 
@@ -32,8 +30,7 @@ pub fn show(ui:&mut Ui,_state:&mut State,cx:&mut Cx){
             panel(ui,&t,|ui|{article(ui,&t,pair[i]);fill_to(ui,fill)})
         });
     }
-    // The footer adds its own space above its rule; the grid ends `GRID_MARGIN` above it, as on the web.
-    ui.add_space(GRID_MARGIN-crate::chrome::FOOTER_SPACE);
+    // The footer keeps its own gap (`space::FOOTER_GAP`) above its rule.
     #[cfg(debug_assertions)]super::home::dev_scroll(ui,top);
 }
 pub fn leave(_state:&mut State,_cx:&mut Cx){}

@@ -20,19 +20,69 @@ pub fn snap(rect:Rect)->Rect{rect.round_to_pixels(pixels_per_point())}
 pub struct Spring{pub value:f32,pub velocity:f32,pub target:f32}
 impl Spring{
     pub fn new(value:f32)->Self{Self{value,velocity:0.0,target:value}}
-    /// Semi-implicit Euler in small sub-steps so large frame gaps stay stable. Returns true while moving.
-    pub fn step(&mut self,dt:f32,stiffness:f32,damping:f32)->bool{
+    /// Semi-implicit Euler in sub-steps of at most 1/240 s, so large frame gaps stay stable. `eps` is the value's
+    /// resolution (1e-3 for a 0..1 progress, 0.05 for points): it snaps to the target once within `eps` and slower than
+    /// `eps` per second. Returns true while moving.
+    pub fn step_to(&mut self,dt:f32,stiffness:f32,damping:f32,eps:f32)->bool{
         let mut left=dt.clamp(0.0,0.1);
         while left>0.0{
             let h=left.min(1.0/240.0);left-=h;
             let force=stiffness*(self.target-self.value)-damping*self.velocity;
             self.velocity+=force*h;self.value+=self.velocity*h;
         }
-        let moving=(self.target-self.value).abs()>0.05||self.velocity.abs()>0.05;
+        self.settle(eps)
+    }
+    fn settle(&mut self,eps:f32)->bool{
+        let moving=(self.target-self.value).abs()>eps||self.velocity.abs()>eps;
         if !moving{self.value=self.target;self.velocity=0.0;}
         moving
     }
     pub fn snap(&mut self,value:f32){*self=Self::new(value);}
+}
+
+/// Critically damped spring constants (Apple's damping ratio 1, no overshoot) for a `response` in seconds:
+/// stiffness (2π/R)² and damping 2·(2π/R). The spring settles in about 1.06 R.
+pub fn critical(response:f32)->(f32,f32){let w=std::f32::consts::TAU/response;(w*w,2.0*w)}
+
+/// A 0..1 progress that follows `target` on a critically damped spring of `response` seconds, stored under `id` and
+/// starting at `from` the first time. It is interruptible: a new target starts from the current value and velocity.
+/// `snap` jumps straight to the target (reduced motion). Requests a repaint while moving.
+pub fn spring_to(ctx:&egui::Context,id:Id,from:f32,target:f32,response:f32,snap:bool)->f32{spring_eps(ctx,id,from,target,response,snap,1e-3)}
+
+/// [`spring_to`] for a value in points (a sliding thumb): settles within 0.05 points, which no screen shows.
+pub fn spring_points(ctx:&egui::Context,id:Id,from:f32,target:f32,response:f32,snap:bool)->f32{spring_eps(ctx,id,from,target,response,snap,0.05)}
+
+fn spring_eps(ctx:&egui::Context,id:Id,from:f32,target:f32,response:f32,snap:bool,eps:f32)->f32{
+    let dt=ctx.input(|i|i.stable_dt).min(0.05);
+    let mut s=ctx.data(|d|d.get_temp::<Spring>(id)).unwrap_or(Spring::new(from));
+    s.target=target;
+    if snap||response<=0.0{s.snap(target);}
+    else{let (k,c)=critical(response);if s.step_to(dt,k,c,eps){ctx.request_repaint();}}
+    ctx.data_mut(|d|d.insert_temp(id,s));
+    s.value
+}
+
+/// The motion vocabulary: every duration, curve and spring the interface uses, in one place. Exits are faster than
+/// entrances; nothing a user triggers runs longer than 300 ms (the owner's boot and first-entrance timings excepted).
+pub mod tokens{
+    /// Hover in or out; a press; its release; a selection; keyboard focus fading out (it appears at once).
+    pub const HOVER:f32=0.15;pub const PRESS:f32=0.10;pub const RELEASE:f32=0.20;pub const SELECT:f32=0.20;pub const FOCUS_OUT:f32=0.12;
+    /// A popover's pop-in spring response (matches egui's own 0.2 s popup fade) and its fade + diffuse out.
+    pub const POPOVER_IN:f32=0.20;pub const POPOVER_OUT:f32=0.15;
+    /// The exit dialog: pop-in spring response, and fade + diffuse out.
+    pub const MODAL_IN:f32=0.25;pub const MODAL_OUT:f32=0.18;
+    /// A page change: the old page fades and diffuses in place, the new one fades in after a short beat.
+    pub const PAGE_OUT:f64=0.22;pub const PAGE_DELAY:f64=0.04;pub const PAGE_IN:f64=0.24;
+    /// The outgoing page's diffusion at the end of its fade, in points.
+    pub const PAGE_BLUR:f32=10.0;
+    /// Scroll reveal: fade, rise (12 points) and stagger (capped at 4 items).
+    pub const REVEAL_FADE:f32=0.40;pub const REVEAL_RISE:f32=0.50;pub const REVEAL_LIFT:f32=12.0;pub const STAGGER:f32=0.04;
+    /// The segmented thumb's glide (spring response).
+    pub const THUMB:f32=0.30;
+    /// Where a popover and a modal scale in from (never from nothing).
+    pub const POP_FROM:f32=0.96;
+    /// A popover's and a modal's diffusion as they fade out, in points.
+    pub const POPOVER_DIFFUSE:f32=3.0;pub const MODAL_DIFFUSE:f32=4.0;
 }
 
 /// `cubic-bezier(x1,y1,x2,y2)` as CSS evaluates it: solve x(t)=progress for t, return y(t).
@@ -48,11 +98,12 @@ pub fn bezier(x1:f32,y1:f32,x2:f32,y2:f32,progress:f32)->f32{
     }
     curve(y1,y2,t)
 }
-/// The old interface's curves (glass.css): `--ease-out` (hover, press), `--ease-soft` (entrances), ease-in (page out),
-/// the theme wave, the lens jelly stretch and the checkmark pop (overshoots).
-pub fn ease_out(p:f32)->f32{bezier(0.25,0.9,0.3,1.0,p)}
+/// The interface's curves. `ease_ui` is the one ease-out for anything entering, leaving or fading (strong, so the
+/// change starts at once, where the eye is); `ease_soft` keeps the owner's slower first entrance; nothing uses an
+/// ease-in, which starts slowly at the moment the user is watching. `wave` is the theme wave's ease-in-out; `stretch`
+/// the lens jelly; `pop` the checkmark (overshoots).
+pub fn ease_ui(p:f32)->f32{bezier(0.23,1.0,0.32,1.0,p)}
 pub fn ease_soft(p:f32)->f32{bezier(0.2,0.75,0.2,1.0,p)}
-pub fn ease_in(p:f32)->f32{bezier(0.5,0.0,0.75,0.2,p)}
 pub fn wave(p:f32)->f32{bezier(0.55,0.0,0.2,1.0,p)}
 pub fn stretch(p:f32)->f32{bezier(0.3,0.6,0.3,1.0,p)}
 pub fn pop(p:f32)->f32{bezier(0.3,1.6,0.5,1.0,p)}
@@ -242,20 +293,31 @@ pub fn gradient_rect(rect:Rect,radius:f32,angle_deg:f32,stops:&[(f32,Color32)])-
     // The outline therefore gets a point wherever it crosses a stop's line, and the inside is filled band by band (the
     // part of the convex shape between two stop lines is convex), so no triangle spans a stop. (A fan from the centre
     // to the corners lost every stop in between: the primary button's 22 % stop and the panel sheen's end.)
-    let mut ring:Vec<(Pos2,Vec2,f32)>=Vec::with_capacity(outline.len()+2*stops.len());
+    // Painted every frame for every panel and primary button: the per-edge stop crossings and the band bounds live in
+    // fixed arrays on the stack, and the mesh is sized once.
+    const MAX_STOPS:usize=8;
+    debug_assert!(stops.len()<=MAX_STOPS,"gradient_rect takes at most {MAX_STOPS} stops");
+    let stops=&stops[..stops.len().min(MAX_STOPS)];
+    let mut ring:Vec<(Pos2,Vec2,f32)>=Vec::with_capacity(outline.len()*(1+stops.len()));
     for (i,(p,n)) in outline.iter().enumerate(){
         let (q,m)=outline[(i+1)%outline.len()];
         let (s0,s1)=(offset(*p),offset(q));
         ring.push((*p,*n,s0));
-        let mut hits:Vec<f32>=stops.iter().map(|s|s.0).filter(|s|*s>s0.min(s1)&&*s<s0.max(s1)).map(|s|(s-s0)/(s1-s0)).collect();
-        hits.sort_by(f32::total_cmp);
-        for f in hits{ring.push((*p+(q-*p)*f,(*n+(m-*n)*f).normalized(),s0+(s1-s0)*f));}
+        let mut hits=[0.0f32;MAX_STOPS];let mut count=0;
+        for &(s,_) in stops{if s>s0.min(s1)&&s<s0.max(s1){hits[count]=(s-s0)/(s1-s0);count+=1;}}
+        let hits=&mut hits[..count];hits.sort_unstable_by(f32::total_cmp);
+        for &f in hits.iter(){ring.push((*p+(q-*p)*f,(*n+(m-*n)*f).normalized(),s0+(s1-s0)*f));}
     }
-    let mut cuts:Vec<f32>=stops.iter().map(|s|s.0).collect();
-    cuts.sort_by(f32::total_cmp);cuts.dedup();
-    let bounds:Vec<f32>=std::iter::once(f32::NEG_INFINITY).chain(cuts).chain(std::iter::once(f32::INFINITY)).collect();
+    // Band bounds: -inf, the distinct stop offsets in order, +inf.
+    let mut bounds=[f32::INFINITY;MAX_STOPS+2];bounds[0]=f32::NEG_INFINITY;
+    for (slot,&(s,_)) in bounds[1..].iter_mut().zip(stops){*slot=s;}
+    bounds[1..=stops.len()].sort_unstable_by(f32::total_cmp);
+    let mut len=1;
+    for k in 1..=stops.len(){if bounds[k]!=bounds[len-1]{bounds[len]=bounds[k];len+=1;}}
+    bounds[len]=f32::INFINITY;let bounds=&bounds[..=len];
     let vertex=|pos:Pos2,color:Color32|Vertex{pos,uv:egui::epaint::WHITE_UV,color};
     let mut mesh=Mesh::default();
+    mesh.reserve_vertices(4*ring.len());mesh.reserve_triangles(3*ring.len());
     for band in bounds.windows(2){
         const EPS:f32=1e-4;
         let base=mesh.vertices.len() as u32;
@@ -535,10 +597,11 @@ pub fn new_visit(ctx:&egui::Context){
     ctx.data_mut(|d|d.insert_temp(reveal_key(),RevealBook{entered:now,..Default::default()}));
 }
 
-/// Scroll reveal (web `reveal.ts`): content first laid out below 93 % of the viewport waits hidden, then fades in
-/// over 1.1 s and rises 44 points (scale .982 to 1) over 1.35 s once it crosses that line; items triggering together
-/// stagger by 110 ms. Content in view when the page opens shows at once.
-pub fn reveal<R>(ui:&mut Ui,motion:bool,add:impl FnOnce(&mut Ui)->R)->R{
+/// Scroll reveal: content first laid out below 93 % of the viewport waits hidden, then fades in over 0.4 s and rises
+/// 12 points (scale .99 to 1) over 0.5 s once it crosses that line; items triggering together stagger by 40 ms (at
+/// most four steps). It runs on every page scrolled, so it stays short and small. Content in view when the page opens
+/// shows at once. Without `moves` (power saver) it only fades; without `motion` it shows at once.
+pub fn reveal<R>(ui:&mut Ui,motion:bool,moves:bool,add:impl FnOnce(&mut Ui)->R)->R{
     if !motion{return ui.scope(add).inner;}
     let id=ui.next_auto_id().with("reveal");
     let ctx=ui.ctx().clone();
@@ -552,18 +615,111 @@ pub fn reveal<R>(ui:&mut Ui,motion:bool,add:impl FnOnce(&mut Ui)->R)->R{
         if now-book.entered<0.35&&top<line{book.seen.insert(id,f64::NEG_INFINITY);return Some(f64::NEG_INFINITY);}
         if top<line||at_end{
             if book.batch_frame!=frame{book.batch_frame=frame;book.batch=0;}
-            let start=now+0.11*book.batch.min(4) as f64;book.batch+=1;
+            let start=now+(tokens::STAGGER*book.batch.min(4) as f32) as f64;book.batch+=1;
             book.seen.insert(id,start);Some(start)
         }else{None}
     });
     let elapsed=start.map_or(0.0,|s|(now-s).max(0.0)) as f32;
-    if start.is_some_and(|s|s==f64::NEG_INFINITY)||elapsed>=1.35{return ui.scope(add).inner;}
+    let span=if moves{tokens::REVEAL_RISE}else{tokens::REVEAL_FADE};
+    if start.is_some_and(|s|s==f64::NEG_INFINITY)||elapsed>=span{return ui.scope(add).inner;}
     // Only a reveal under way needs the next frame. One still waiting below the fold is re-checked whenever a frame
     // runs anyway: it can only start after a scroll or a layout change, and both repaint. (Asking for a repaint while
     // waiting kept the window drawing at the full refresh rate on every page with unrevealed content.)
     if start.is_some(){ctx.request_repaint();}
-    let (o,m)=if start.is_some(){(ease_soft(elapsed/1.1),ease_soft(elapsed/1.35))}else{(0.0,0.0)};
-    shifted_scaled(ui,o,Vec2::new(0.0,44.0*(1.0-m)),0.982+0.018*m,add)
+    let (o,m)=if start.is_some(){(ease_ui(elapsed/tokens::REVEAL_FADE),ease_ui(elapsed/tokens::REVEAL_RISE))}else{(0.0,0.0)};
+    if !moves{return shifted(ui,o,Vec2::ZERO,add);}
+    shifted_scaled(ui,o,Vec2::new(0.0,tokens::REVEAL_LIFT*(1.0-m)),0.99+0.01*m,add)
+}
+
+/// Like [`shifted_scaled`], but scaling about `pivot` (the visible viewport's centre for a page taller than the
+/// window, so its visible top does not drift by a page-length-dependent amount).
+pub fn shifted_scaled_about<R>(ui:&mut Ui,pivot:Pos2,opacity:f32,offset:Vec2,scale:f32,add:impl FnOnce(&mut Ui)->R)->R{
+    let layer=ui.layer_id();
+    let start=ui.ctx().graphics(|g|g.get(layer).map_or(0,|l|l.next_idx().0));
+    let inner=ui.scope(|ui|{ui.multiply_opacity(opacity.clamp(0.0,1.0));add(ui)});
+    let transform=shift_scale_transform(pivot,offset,scale,ui.ctx().pixels_per_point());
+    if transform!=TSTransform::IDENTITY{move_after_rounding(ui,layer,start,transform);}
+    inner.inner
+}
+
+/// The eight directions of a diffusion ring (unit vectors at 45-degree steps).
+const RING:[Vec2;8]={const D:f32=std::f32::consts::FRAC_1_SQRT_2;
+    [Vec2::new(1.0,0.0),Vec2::new(D,D),Vec2::new(0.0,1.0),Vec2::new(-D,D),Vec2::new(-1.0,0.0),Vec2::new(-D,-D),Vec2::new(0.0,-1.0),Vec2::new(D,-D)]};
+
+/// The per-copy alpha that makes `n` overlapping copies cover `opacity` where they all overlap (alpha blending
+/// stacks as 1 − (1 − a)ⁿ).
+pub fn tap_alpha(opacity:f32,n:usize)->f32{1.0-(1.0-opacity.clamp(0.0,1.0)).powf(1.0/n.max(1) as f32)}
+
+/// Fades `shape` to `alpha` of itself without cloning text galleys (text carries its own opacity factor).
+fn fade_shape(shape:&mut Shape,alpha:f32){
+    match shape{
+        Shape::Text(text)=>text.opacity_factor*=alpha,
+        Shape::Vec(shapes)=>for s in shapes{fade_shape(s,alpha);},
+        Shape::Noop=>{},
+        _=>egui::epaint::shape_transform::adjust_colors(shape,move|c|if *c!=Color32::PLACEHOLDER{*c=c.gamma_multiply(alpha);}),
+    }
+}
+
+/// Fade + diffuse in place (an exit that dissolves where it is, with no movement and so no motion blur): `shapes` at
+/// `opacity`, drawn as one copy in place plus eight on a ring `radius` points out, so their edges soften into the
+/// page as they fade. Nothing moves: the copies spread symmetrically about where the content was.
+pub fn diffused(shapes:&[egui::epaint::ClippedShape],radius:f32,opacity:f32)->Vec<egui::epaint::ClippedShape>{
+    let opacity=opacity.clamp(0.0,1.0);
+    if opacity<=0.0{return Vec::new();}
+    let offsets:Vec<Vec2>=if radius<0.25{vec![Vec2::ZERO]}else{std::iter::once(Vec2::ZERO).chain(RING.iter().map(|d|*d*radius)).collect()};
+    let alpha=tap_alpha(opacity,offsets.len());
+    let mut out=Vec::with_capacity(shapes.len()*offsets.len());
+    for offset in &offsets{
+        for clipped in shapes{
+            let mut shape=clipped.shape.clone();
+            if *offset!=Vec2::ZERO{shape.translate(*offset);}
+            if alpha<1.0{fade_shape(&mut shape,alpha);}
+            out.push(egui::epaint::ClippedShape{clip_rect:clipped.clip_rect.expand(radius),shape,transform_after_tessellation:clipped.transform_after_tessellation});
+        }
+    }
+    out
+}
+
+/// Replaces what was painted on `layer` since shape `start` by its fade + diffuse ([`diffused`]): the exit of the boot
+/// column and of the exit dialog.
+pub fn diffuse_since(ctx:&egui::Context,layer:egui::LayerId,start:usize,radius:f32,opacity:f32){
+    ctx.graphics_mut(|g|{
+        let list=g.entry(layer);let end=list.next_idx().0;
+        if end<=start{return;}
+        let shapes:Vec<egui::epaint::ClippedShape>=list.all_entries().skip(start).take(end-start).cloned().collect();
+        for i in start..end{list.reset_shape(ShapeIdx(i));}
+        for s in diffused(&shapes,radius,opacity){push(list,s);}
+    });
+}
+
+/// The index the next shape painted on `layer` will get (where a later [`diffuse_since`] or transform starts).
+pub fn next_shape(ctx:&egui::Context,layer:egui::LayerId)->usize{ctx.graphics(|g|g.get(layer).map_or(0,|l|l.next_idx().0))}
+
+/// Everything painted on `layer` so far this frame: a popover's last open frame, kept so it can leave in place.
+pub fn snapshot(ctx:&egui::Context,layer:egui::LayerId)->Vec<egui::epaint::ClippedShape>{
+    ctx.graphics(|g|g.get(layer).map(|l|l.all_entries().cloned().collect()).unwrap_or_default())
+}
+
+/// Paints `shapes` on `layer` at `opacity`, diffused over `radius` points: a popover fading out in place.
+pub fn replay(ctx:&egui::Context,layer:egui::LayerId,shapes:&[egui::epaint::ClippedShape],radius:f32,opacity:f32){
+    let copies=diffused(shapes,radius,opacity);
+    if copies.is_empty(){return;}
+    ctx.graphics_mut(|g|{let list=g.entry(layer);for c in copies{push(list,c);}});
+}
+
+/// Adds a whole [`ClippedShape`], keeping its after-tessellation transform (`PaintList::add` takes only the clip and
+/// the shape).
+fn push(list:&mut egui::layers::PaintList,shape:egui::epaint::ClippedShape){
+    let idx=list.add(shape.clip_rect,Shape::Noop);
+    list.mutate_shape(idx,|slot|*slot=shape);
+}
+
+/// Scales what was painted on `layer` since `start` by `scale` about `origin`, after tessellation (a pop-in).
+pub fn scale_since(ctx:&egui::Context,layer:egui::LayerId,start:usize,origin:Pos2,scale:f32){
+    if scale==1.0{return;}
+    let c=origin.to_vec2();
+    let transform=TSTransform::from_translation(c)*TSTransform::from_scaling(scale)*TSTransform::from_translation(-c);
+    ctx.graphics_mut(|g|{let list=g.entry(layer);let end=list.next_idx();list.transform_after_rounding_range(ShapeIdx(start),end,transform);});
 }
 
 /// Like [`shifted`], also scaling the content about its centre. At rest (no offset, scale 1) nothing is transformed,
@@ -580,6 +736,45 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
 
 #[cfg(test)]mod tests{
     use super::*;
+    /// Nine copies at `tap_alpha` stack back to the requested opacity where they all overlap, and full opacity needs
+    /// no fading at all.
+    #[test]fn diffusion_copies_stack_to_the_requested_opacity(){
+        for n in [1usize,9]{for o in [0.0f32,0.1,0.5,0.9,1.0]{
+            let a=tap_alpha(o,n);
+            assert!((1.0-(1.0-a).powi(n as i32)-o).abs()<1e-5,"{n} copies at {o}");
+        }}
+        assert_eq!(tap_alpha(1.0,9),1.0);
+    }
+    /// A diffused exit never moves: the copies sit symmetrically about the original (their mean offset is zero), keep
+    /// its transform, and an exit at zero opacity paints nothing.
+    #[test]fn diffused_copies_spread_symmetrically_in_place(){
+        let rect=Rect::from_min_size(Pos2::new(10.0,20.0),Vec2::splat(30.0));
+        let transform=TSTransform::from_scaling(0.98);
+        let original=egui::epaint::ClippedShape{clip_rect:rect,shape:Shape::rect_filled(rect,0.0,Color32::WHITE),transform_after_tessellation:transform};
+        let copies=diffused(std::slice::from_ref(&original),3.0,0.6);
+        assert_eq!(copies.len(),9);
+        let mean=copies.iter().map(|c|c.shape.visual_bounding_rect().center().to_vec2()).fold(Vec2::ZERO,|a,b|a+b)/9.0;
+        assert!((mean-rect.center().to_vec2()).length()<1e-4,"mean centre {mean:?}");
+        assert!(copies.iter().all(|c|c.transform_after_tessellation==transform&&c.clip_rect==rect.expand(3.0)));
+        assert!(diffused(std::slice::from_ref(&original),3.0,0.0).is_empty());
+        assert_eq!(diffused(std::slice::from_ref(&original),0.0,1.0).len(),1);
+    }
+    /// A critically damped spring reaches its target without overshoot and settles in about its response time.
+    #[test]fn critical_springs_settle_without_overshoot(){
+        let (k,c)=critical(0.2);
+        let mut s=Spring::new(0.0);s.target=1.0;
+        let (mut t,mut peak)=(0.0f32,0.0f32);
+        let mut at_response=0.0;
+        while s.step_to(1.0/60.0,k,c,1e-3){
+            t+=1.0/60.0;peak=peak.max(s.value);
+            if at_response==0.0&&t>=0.2*1.06{at_response=s.value;}
+            assert!(t<1.0,"still moving after 1 s");
+        }
+        assert!(peak<=1.0+1e-3,"overshoot to {peak}");
+        // Within 2 % at 1.06 x the response (the exact solution is within 1 %; the sub-stepped integration lags slightly).
+        assert!(at_response>0.98,"only {at_response} of the way at 1.06 x the response");
+        assert_eq!((s.value,s.velocity),(1.0,0.0));
+    }
     /// A frame captured over the tint gives back the content painted on it: opaque content unchanged, translucent
     /// content with its own colour and alpha, bare tint transparent.
     #[test]fn remove_tint_recovers_what_was_painted_over_it(){
@@ -652,13 +847,13 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
     }
     #[test]fn bezier_endpoints_and_monotonic(){
         assert!(ease_soft(0.0).abs()<1e-4&&(ease_soft(1.0)-1.0).abs()<1e-4);
-        let mut last=0.0;for i in 1..=20{let v=ease_out(i as f32/20.0);assert!(v>=last-1e-4);last=v;}
+        let mut last=0.0;for i in 1..=20{let v=ease_ui(i as f32/20.0);assert!(v>=last-1e-4);last=v;}
         // Linear curve stays linear.
         assert!((bezier(0.0,0.0,1.0,1.0,0.37)-0.37).abs()<1e-3);
     }
     #[test]fn spring_settles_on_target(){
         let mut s=Spring::new(0.0);s.target=100.0;
-        for _ in 0..240{s.step(1.0/60.0,420.0,38.0);}
+        for _ in 0..240{s.step_to(1.0/60.0,420.0,38.0,0.05);}
         assert_eq!(s.value,100.0);
     }
     #[test]fn wheel_glide_eases_to_target_and_stops(){
@@ -731,14 +926,14 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
     }
     #[test]fn reveals_waiting_below_the_fold_let_the_window_rest(){
         let ctx=egui::Context::default();
-        let below=|ui:&mut Ui|{ui.add_space(2000.0);reveal(ui,true,|ui|{ui.label("below the fold");});};
+        let below=|ui:&mut Ui|{ui.add_space(2000.0);reveal(ui,true,true,|ui|{ui.label("below the fold");});};
         frame(&ctx,0.0,|_|{});new_visit(&ctx);
         let mut delay=std::time::Duration::ZERO;
         for k in 1..6{delay=frame(&ctx,1.0+k as f64*0.1,below);}
         assert!(delay>std::time::Duration::from_secs(1),"a waiting reveal asked to be redrawn after {delay:?}");
         // One that has started animating keeps the frames coming until it ends.
         let ctx=egui::Context::default();
-        let near=|ui:&mut Ui|{reveal(ui,true,|ui|{ui.label("in view");});};
+        let near=|ui:&mut Ui|{reveal(ui,true,true,|ui|{ui.label("in view");});};
         frame(&ctx,0.0,|_|{});new_visit(&ctx);
         assert_eq!(frame(&ctx,1.0,near),std::time::Duration::ZERO,"a reveal under way must ask for the next frame");
         for k in 1..20{frame(&ctx,1.0+k as f64*0.1,near);}

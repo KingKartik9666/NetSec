@@ -1,7 +1,7 @@
 //! Shared building blocks in the glass style: cards, tags, buttons, segmented pills, chips, page headers, notices,
 //! key/value lists, JSON details, evidence bars and the boot visuals (orbit, progress ring, segmented bar).
-use crate::{glass::{self,Depth},motion,theme::{self,Theme,size}};
-use egui::{Align,Align2,Color32,CornerRadius,FontId,Frame,Layout,Margin,Pos2,Rect,Response,RichText,Sense,Shape,Stroke,Ui,Vec2,epaint::PathShape};
+use crate::{glass::{self,Depth},motion::{self,tokens},theme::{self,Theme,size,radius,space}};
+use egui::{Align,Align2,Color32,FontId,Frame,Layout,Margin,Pos2,Rect,Response,RichText,Sense,Shape,Stroke,Ui,Vec2,epaint::PathShape};
 use serde_json::Value;
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
@@ -17,36 +17,50 @@ fn tone_colors(t:&Theme,tone:Tone)->(Color32,Color32,Color32){
     }
 }
 
-/// A glass panel for one group of content (radius 10; CSS padding 28 inside a 1-px border, so the content starts 29
-/// in). It reveals itself the first time it scrolls into view.
+/// A glass panel for one group of content: the window's corner (`radius::BOX`) and `space::CARD` from its outer edge
+/// to its content on every side. It reveals itself the first time it scrolls into view.
 pub fn card<R>(ui:&mut Ui,t:&Theme,add:impl FnOnce(&mut Ui)->R)->R{glass_card(ui,t,None,add)}
 
 /// A glass panel with a custom base fill.
 pub fn card_tinted<R>(ui:&mut Ui,t:&Theme,fill:Color32,add:impl FnOnce(&mut Ui)->R)->R{glass_card(ui,t,Some(fill),add)}
 
-/// The space from a card's outer edge to its content: CSS `padding: 28px` inside the 1-px border.
-pub const CARD_PAD:f32=29.0;
+/// The space from a card's outer edge to its content.
+pub const CARD_PAD:f32=space::CARD;
 
 fn glass_card<R>(ui:&mut Ui,t:&Theme,fill:Option<Color32>,add:impl FnOnce(&mut Ui)->R)->R{
-    motion::reveal(ui,t.motion,|ui|{
+    motion::reveal(ui,t.motion,t.moves(),|ui|{
         let slot=ui.painter().add(Shape::Noop);
         let inner=Frame::new().inner_margin(Margin::same(CARD_PAD as i8)).show(ui,|ui|{ui.set_width(ui.available_width());add(ui)});
-        glass::paint_at(ui.painter(),slot,inner.response.rect,10.0,t,Depth::Panel,fill);
+        glass::paint_at(ui.painter(),slot,inner.response.rect,radius::BOX,t,Depth::Panel,fill);
         inner.inner
     })
 }
 
-/// Inset glass inside a panel (result and insight cards): tint fill, strong hairline, top rim; radius 9, padding 16.
+/// Inset glass inside a panel (the boot failure message): tint fill, strong hairline, top rim; the box shape, with
+/// `space::INSET_S` padding.
 pub fn inset<R>(ui:&mut Ui,t:&Theme,add:impl FnOnce(&mut Ui)->R)->R{
     let slot=ui.painter().add(Shape::Noop);
-    let inner=Frame::new().inner_margin(Margin::same(16)).show(ui,|ui|{ui.set_width(ui.available_width());add(ui)});
-    glass::paint_at(ui.painter(),slot,inner.response.rect,9.0,t,Depth::Inset,None);
+    let inner=Frame::new().inner_margin(Margin::same(space::INSET_S as i8)).show(ui,|ui|{ui.set_width(ui.available_width());add(ui)});
+    glass::paint_at(ui.painter(),slot,inner.response.rect,radius::BOX,t,Depth::Inset,None);
     inner.inner
 }
 
-/// A soft block (key/value groups, JSON, notes): soft fill, radius 8, padding 14.
+/// An inset glass card (result and insight cards): `fill`, a 1-px `border` and the top rim, the box shape. `pad` runs
+/// from the outer edge (border included) to the content, the same on every side. The one painter for these cards.
+pub fn inset_card<R>(ui:&mut Ui,t:&Theme,pad:f32,fill:Color32,border:Color32,add:impl FnOnce(&mut Ui)->R)->R{
+    let slot=ui.painter().add(Shape::Noop);
+    let inner=Frame::new().inner_margin(Margin::same(pad as i8)).show(ui,|ui|{ui.set_width(ui.available_width());add(ui)});
+    let rect=inner.response.rect;
+    ui.painter().set(slot,Shape::Vec(vec![
+        Shape::Rect(egui::epaint::RectShape::new(rect,radius::cr(radius::BOX),fill,Stroke::new(1.0,border),egui::StrokeKind::Inside)),
+        glass::rims(rect,radius::BOX,t.p.rim,Color32::TRANSPARENT),
+    ]));
+    inner.inner
+}
+
+/// A soft block (key/value groups, JSON, notes): soft fill, the box shape, `space::BLOCK` on every side.
 pub fn soft<R>(ui:&mut Ui,t:&Theme,add:impl FnOnce(&mut Ui)->R)->R{
-    Frame::new().fill(t.p.soft).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14))
+    Frame::new().fill(t.p.soft).corner_radius(radius::cr(radius::BOX)).inner_margin(Margin::same(space::BLOCK as i8))
         .show(ui,|ui|{ui.set_width(ui.available_width());add(ui)}).inner
 }
 
@@ -68,105 +82,172 @@ pub fn step_heading(ui:&mut Ui,t:&Theme,number:&str,title:&str,note:Option<&str>
     ui.add_space(8.0);
 }
 
-/// A small status tag (web mini-tag): radius 4, padding 4 × 7, 9 px upper case with .5 tracking in a 13.5 line. It
-/// is painted at exactly that size: a `Frame` stretched to the height of a centred heading row (about 34 points).
+/// A small status tag (web mini-tag): the control radius, padding 4 × 8, 9 px upper case with .5 tracking in a 13.5
+/// line. It is painted at exactly that size: a `Frame` stretched to the height of a centred heading row (about 34
+/// points).
 pub fn tag(ui:&mut Ui,t:&Theme,text:&str,tone:Tone)->Response{
     let (fill,border,ink)=tone_colors(t,tone);
     // Neutral tags are the web mini-tag: tint fill, no border. Toned tags add a 1-px border outside the padding.
     let line=if tone==Tone::Neutral{0.0}else{1.0};
     let galley=egui::WidgetText::from(RichText::new(text.to_uppercase()).size(9.0).extra_letter_spacing(0.5).line_height(Some(13.5)).color(ink))
         .into_galley(ui,Some(egui::TextWrapMode::Extend),f32::INFINITY,egui::TextStyle::Small);
-    let (rect,response)=ui.allocate_exact_size(galley.size()+Vec2::new(14.0,8.0)+Vec2::splat(2.0*line),Sense::hover());
+    let (rect,response)=ui.allocate_exact_size(galley.size()+Vec2::new(2.0*space::S,space::S)+Vec2::splat(2.0*line),Sense::hover());
     if ui.is_rect_visible(rect){
-        ui.painter().rect(rect,CornerRadius::same(4),fill,Stroke::new(line,border),egui::StrokeKind::Inside);
-        ui.painter().galley(rect.min+Vec2::new(7.0,4.0)+Vec2::splat(line),galley,ink);
+        ui.painter().rect(rect,radius::cr(radius::CONTROL),fill,Stroke::new(line,border),egui::StrokeKind::Inside);
+        ui.painter().galley(rect.min+Vec2::new(space::S,space::XS)+Vec2::splat(line),galley,ink);
     }
     // The original text, not the upper-cased one drawn (CSS `text-transform` leaves the accessible name alone).
     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,true,text));
     response
 }
 
-/// Press, hover and lift state shared by the buttons (.45 s ease-out; instant when motion is reduced).
-fn button_state(ui:&Ui,t:&Theme,response:&Response,enabled:bool)->(f32,f32){
-    let hover=motion::approach(ui.ctx(),response.id.with("hover"),if enabled&&(response.hovered()||response.has_focus()){1.0}else{0.0},t.tween(0.45));
-    let press=motion::approach(ui.ctx(),response.id.with("press"),if enabled&&response.is_pointer_button_down_on(){1.0}else{0.0},t.tween(if response.is_pointer_button_down_on(){0.12}else{0.45}));
+/// Hover and press for anything pressable: hover eases in and out over 0.15 s, a press lands in 0.10 s and lets go
+/// in 0.20 s. Keyboard focus shows at once (tabbing through controls never waits on a tween).
+pub fn press_state(ui:&Ui,t:&Theme,response:&Response,enabled:bool)->(f32,f32){
+    let keyboard=response.has_focus()&&!response.hovered();
+    let hover=motion::approach(ui.ctx(),response.id.with("hover"),if enabled&&(response.hovered()||response.has_focus()){1.0}else{0.0},
+        if keyboard{0.0}else{t.tween(tokens::HOVER)});
+    let down=enabled&&response.is_pointer_button_down_on();
+    let press=motion::approach(ui.ctx(),response.id.with("press"),if down{1.0}else{0.0},t.tween(if down{tokens::PRESS}else{tokens::RELEASE}));
     (hover,press)
 }
 
-/// A button label in CSS's 1.5 line box. The colour is part of the text: a galley laid out without one takes the theme's
-/// ink (`override_text_color`), which `Painter::galley`'s fallback colour does not replace (the primary label came out
-/// dark on the iris).
-fn button_galley(ui:&Ui,text:&str,family:egui::FontFamily,color:Color32)->std::sync::Arc<egui::Galley>{
-    egui::WidgetText::from(RichText::new(text).family(family).size(13.0).line_height(Some(19.5)).color(color))
-        .into_galley(ui,Some(egui::TextWrapMode::Extend),f32::INFINITY,egui::TextStyle::Button)
+/// How a glass button is drawn. `primary`: the iris gradient, white SemiBold text and an accent glow; otherwise clear
+/// glass (tint fill, strong hairline, top rim). `width` fixes the width (full-width buttons); otherwise the label plus
+/// `pad` on each side (plus the 1-px border), at least `min_width`. `arrow` draws the label's trailing "↗"; the
+/// accessible name stays the label without it. `lift`: hover raises it 1 point (buttons; not the suggestion chips).
+/// `inset`: it sits on an inset card rather than on the panel (what a disabled primary's faded label shows through).
+#[derive(Clone,Copy,Debug)]
+pub struct Look{pub primary:bool,pub font:f32,pub height:f32,pub pad:f32,pub radius:f32,pub width:Option<f32>,pub min_width:f32,pub center:bool,pub arrow:bool,pub lift:bool,pub inset:bool}
+impl Look{
+    /// The one strong call to action in a group: the control radius, 48 tall, the label 16 in from the outer edge,
+    /// 13 px SemiBold, left-aligned.
+    pub const PRIMARY:Look=Look{primary:true,font:13.0,height:space::CONTROL_H,pad:space::CONTROL_X-1.0,radius:radius::CONTROL,width:None,min_width:0.0,center:false,arrow:false,lift:true,inset:false};
+    /// Every other action: the control radius, 48 tall, 16 either side of the label, 13 px Regular, centred.
+    pub const SECONDARY:Look=Look{primary:false,font:13.0,height:space::CONTROL_H,pad:space::CONTROL_X-1.0,radius:radius::CONTROL,width:None,min_width:0.0,center:true,arrow:false,lift:true,inset:false};
+    pub const fn wide(self,width:f32)->Look{Look{width:Some(width),..self}}
+    pub const fn tall(self,height:f32)->Look{Look{height,..self}}
+    pub const fn arrow(self)->Look{Look{arrow:true,..self}}
+    pub const fn on_inset(self)->Look{Look{inset:true,..self}}
 }
-/// Chrome sets button text 2 points higher than egui centres the same line box (old screenshots, 46 and 48 tall; the
-/// page buttons in `screens::chat` use the same lift).
-const BUTTON_TEXT_LIFT:f32=2.0;
 
-/// The surface a disabled primary button fades into: the page colour under the glass panel. CSS fades the button as one
-/// layer, so its white label lands on this surface at 48 %, not on the faded gradient.
-fn panel_surface(t:&Theme)->Color32{
-    let [r,g,b,a]=t.p.panel.to_srgba_unmultiplied();
-    t.p.bg.lerp_to_gamma(Color32::from_rgb(r,g,b),a as f32/255.0)
+/// The surface under a button as the palette composes it: the page colour, the glass panel and, on an inset card, its
+/// tint. A disabled primary is faded as one layer, so this is what its label shows through. (The aurora under the glass
+/// tints the real surface a little; it has no single colour to take.)
+fn surface(t:&Theme,inset:bool)->Color32{
+    let over=|below:Color32,above:Color32|{let [r,g,b,a]=above.to_srgba_unmultiplied();below.lerp_to_gamma(Color32::from_rgb(r,g,b),a as f32/255.0)};
+    let panel=over(t.p.bg,t.p.panel);
+    if inset{over(panel,t.p.tint)}else{panel}
 }
 
-/// The one strong call to action in a group (`.primary-button`: r 6, 48 tall, padding 15 inside a 1-px border, 13 px
-/// SemiBold white, left-aligned): the iris gradient (#696fdb / #4c54d4 / #4145b3) with a coloured glow outside the
-/// button; it lifts 1 point on hover and presses to .975. Disabled, the whole button fades to 48 %.
-pub fn primary(ui:&mut Ui,t:&Theme,text:&str,enabled:bool)->Response{
-    let galley=button_galley(ui,text,theme::semibold(),Color32::WHITE);
-    let size=Vec2::new((galley.size().x+32.0).ceil(),48.0);
-    let (rect,response)=ui.allocate_exact_size(size,if enabled{Sense::click()}else{Sense::hover()});
-    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,enabled,galley.text()));
-    if ui.is_rect_visible(rect){
-        let (hover,press)=button_state(ui,t,&response,enabled);
-        let scale=1.0-0.025*press;
-        let r=Rect::from_center_size(rect.center()-Vec2::new(0.0,hover),rect.size()*scale);
-        let mut painter=ui.painter().clone();
-        if !enabled{painter.multiply_opacity(0.48);}
-        // `0 12px 26px -14px accent@.8`, on hover `0 16px 32px -14px accent@.9`: outside the button only, so it never
-        // shows through a faded (disabled) button.
-        painter.add(glass::drop_shadow(r,6.0,[0.0,12.0+4.0*hover],26.0+6.0*hover,-14.0,t.p.accent_strong.gamma_multiply(0.8+0.1*hover)));
-        let stops:Vec<(f32,Color32)>=theme::PRIMARY.iter().zip(theme::PRIMARY_HOVER.iter()).map(|((a,ca),(b,cb))|(a+(b-a)*hover,motion::mix(*ca,*cb,hover))).collect();
-        painter.add(motion::gradient_rect(r,6.0,135.0,&stops));
-        // The hover state drops the bottom shade (CSS swaps the inset shadow for the brighter rim alone).
-        painter.add(glass::rims(r,6.0,Color32::from_white_alpha((76.0+13.0*hover) as u8),Color32::from_black_alpha((38.0*(1.0-hover)) as u8)));
-        let at=Pos2::new(r.left()+16.0,r.center().y-galley.size().y*0.5-BUTTON_TEXT_LIFT);
-        if enabled{
-            // egui's light-theme glyph atlas maps coverage to alpha linearly, which leaves white text on the iris thin;
-            // a second pass gives 2c - c², the curve the dark theme already uses (as `screens::chat` buttons do).
-            for _ in 0..if t.dark{1}else{2}{painter.galley(at,galley.clone(),Color32::WHITE);}
-        }else{
-            ui.painter().galley_with_override_text_color(at,galley.clone(),panel_surface(t).lerp_to_gamma(Color32::WHITE,0.48));
+/// A CSS `box-shadow: x y blur spread color` drawn only outside `rect` (rounded by `radius`), as `glass::drop_shadow`
+/// does, but with vertices every 16 points along the straight edges as well as round the corners. A wide button's
+/// glow (spread −14) fades out towards its corners; with vertices only there, the faint corner value would be
+/// stretched along the whole bottom edge.
+fn outer_shadow(rect:Rect,radius:f32,offset:Vec2,blur:f32,spread:f32,color:Color32)->Shape{
+    fn erf(x:f32)->f32{
+        // Abramowitz and Stegun 7.1.26 (error below 1.5e-7).
+        let t=1.0/(1.0+0.327_591_1*x.abs());
+        let y=1.0-(((((1.061_405_4*t-1.453_152_0)*t)+1.421_413_7)*t-0.284_496_74)*t+0.254_829_6)*t*(-x*x).exp();
+        y.copysign(x)
+    }
+    const RINGS:[f32;10]=[0.0,1.5,4.0,8.0,13.0,20.0,29.0,40.0,54.0,70.0];
+    let shadow=rect.translate(offset).expand(spread);
+    let k=1.0/((blur/2.0).max(0.01)*std::f32::consts::SQRT_2);
+    let axis=|v:f32,a:f32,b:f32|if a>=b{0.0}else{0.5*(erf((v-a)*k)-erf((v-b)*k))};
+    let strength=|p:Pos2|axis(p.x,shadow.left(),shadow.right())*axis(p.y,shadow.top(),shadow.bottom());
+    let reach=offset.x.abs().max(offset.y.abs())+spread.max(0.0)+1.5*blur;
+    let r=radius.clamp(0.0,rect.width().min(rect.height())/2.0);
+    let inner=rect.shrink(r);
+    // The outline as (point on the inner rect, outward direction): each corner's quarter arc, then the straight edge
+    // to the next corner.
+    let corners=[(inner.right_top(),-90.0f32),(inner.right_bottom(),0.0),(inner.left_bottom(),90.0),(inner.left_top(),180.0)];
+    let mut outline=Vec::with_capacity(36+((inner.width()+inner.height())/8.0) as usize);
+    for (i,(centre,start)) in corners.iter().enumerate(){
+        let dir=|degrees:f32|Vec2::angled(degrees.to_radians());
+        for s in 0..=8{outline.push((*centre,dir(start+90.0*s as f32/8.0)));}
+        let next=corners[(i+1)%4].0;
+        let pieces=((next-*centre).length()/16.0).ceil().max(1.0) as usize;
+        for s in 1..pieces{outline.push((*centre+(next-*centre)*(s as f32/pieces as f32),dir(start+90.0)));}
+    }
+    let steps=RINGS.iter().copied().filter(|d|*d<reach).chain(std::iter::once(reach));
+    let ring=outline.len() as u32;
+    let mut mesh=egui::Mesh::default();
+    mesh.reserve_vertices(outline.len()*(RINGS.len()+1));
+    for d in steps{
+        for (base,dir) in &outline{let pos=*base+*dir*(r+d);mesh.colored_vertex(pos,color.gamma_multiply(strength(pos)));}
+    }
+    let rings=mesh.vertices.len() as u32/ring.max(1);
+    mesh.reserve_triangles((rings.saturating_sub(1)*ring*2) as usize);
+    for step in 0..rings.saturating_sub(1){
+        for i in 0..ring{
+            let (a,b)=(step*ring+i,step*ring+(i+1)%ring);
+            mesh.add_triangle(a,b,b+ring);mesh.add_triangle(a,b+ring,a+ring);
         }
-        focus_ring(ui,t,&response,r,6.0);
+    }
+    Shape::mesh(mesh)
+}
+
+/// One glass button, the only button painter. Hover lifts it 1 point and brightens it; a press scales it to .975
+/// (without movement under reduced motion or power saver, only the colour change); disabled draws it faded.
+pub fn button(ui:&mut Ui,t:&Theme,text:&str,enabled:bool,look:Look)->Response{
+    let family=if look.primary{theme::semibold()}else{egui::FontFamily::Proportional};
+    let shown=if look.arrow{format!("{text} \u{2197}")}else{text.to_owned()};
+    // The colour is set on the text itself: a galley laid out without one takes the theme's ink, which `galley`'s
+    // fallback colour does not override. The 1.5 line box is the CSS one, so the label centres as it did there.
+    let galley=egui::WidgetText::from(RichText::new(shown).family(family).size(look.font).line_height(Some(look.font*1.5)).color(if look.primary{Color32::WHITE}else{t.p.ink}))
+        .into_galley(ui,Some(egui::TextWrapMode::Extend),f32::INFINITY,egui::TextStyle::Button);
+    let width=look.width.unwrap_or((galley.size().x+2.0*look.pad+2.0).ceil().max(look.min_width));
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(width,look.height),if enabled{Sense::click()}else{Sense::hover()});
+    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,enabled,text));
+    if ui.is_rect_visible(rect){
+        let (hover,press)=press_state(ui,t,&response,enabled);
+        let moves=t.moves();
+        let lift=if look.lift&&moves{hover}else{0.0};
+        let r=Rect::from_center_size(rect.center()-Vec2::new(0.0,lift),rect.size()*if moves{1.0-0.025*press}else{1.0});
+        let mut painter=ui.painter().clone();
+        if !enabled{painter.multiply_opacity(theme::DISABLED);}
+        let radius=look.radius;
+        if look.primary{
+            // `0 12px 26px -14px accent@.8`, on hover `0 16px 32px -14px accent@.9`: drawn outside the button only.
+            painter.add(outer_shadow(r,radius,Vec2::new(0.0,12.0+4.0*hover),26.0+6.0*hover,-14.0,t.p.accent_strong.gamma_multiply(0.8+0.1*hover)));
+            let mut stops=[(0.0,Color32::TRANSPARENT);3];
+            for (stop,((a,ca),(b,cb))) in stops.iter_mut().zip(theme::PRIMARY.iter().zip(theme::PRIMARY_HOVER.iter())){*stop=(a+(b-a)*hover,motion::mix(*ca,*cb,hover));}
+            painter.add(motion::gradient_rect(r,radius,135.0,&stops));
+            // The hover state drops the bottom shade (CSS swaps the inset shadow for the brighter rim alone).
+            painter.add(glass::rims(r,radius,Color32::from_white_alpha((76.0+13.0*hover) as u8),Color32::from_black_alpha((38.0*(1.0-hover)) as u8)));
+        }else{
+            painter.rect(r,radius::cr(radius),motion::mix(t.p.tint,t.p.tint_hover,hover),
+                Stroke::new(1.0,motion::mix(t.p.line_strong,t.p.accent.gamma_multiply(0.4),hover)),egui::StrokeKind::Inside);
+            painter.add(glass::rims(r,radius,t.p.rim.gamma_multiply(1.0-hover),Color32::TRANSPARENT));
+            glass::register(ui.ctx(),r,false);
+        }
+        let x=if look.center{r.center().x-galley.size().x*0.5}else{r.left()+1.0+look.pad};
+        // Chrome sets button text about 2 points higher than egui centres the same line box (measured on the old
+        // screenshots at 46 and 48 points tall).
+        let at=Pos2::new(x,r.center().y-galley.size().y*0.5-(look.font*0.15).round());
+        if look.primary{
+            // White on the iris: egui's light-theme glyph atlas maps coverage to alpha linearly, which leaves light text
+            // on a dark fill thin (the dark theme uses 2c − c²). Two passes give 2c − c² in the light theme too.
+            let passes=if t.dark{1}else{2};
+            if enabled{for _ in 0..passes{painter.galley(at,galley.clone(),Color32::WHITE);}}
+            else{
+                // CSS fades the button as one layer, so its white text lands on the surface below at the disabled
+                // strength, not on the faded fill.
+                let ink=surface(t,look.inset).lerp_to_gamma(Color32::WHITE,theme::DISABLED);
+                for _ in 0..passes{ui.painter().galley_with_override_text_color(at,galley.clone(),ink);}
+            }
+        }else{painter.galley(at,galley,t.p.ink);}
+        focus_ring(ui,t,&response,r,radius);
     }
     response
 }
 
-/// Every other action (`.secondary-button`: r 6, 48 tall, padding 17 inside a 1-px border, 13 px, centred): inset glass
-/// (tint fill, strong hairline, top rim). On hover the fill brightens, the border turns iris and the button lifts 1
-/// point.
-pub fn secondary(ui:&mut Ui,t:&Theme,text:&str,enabled:bool)->Response{
-    let galley=button_galley(ui,text,egui::FontFamily::Proportional,t.p.ink);
-    let size=Vec2::new((galley.size().x+36.0).ceil(),48.0);
-    let (rect,response)=ui.allocate_exact_size(size,if enabled{Sense::click()}else{Sense::hover()});
-    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,enabled,galley.text()));
-    if ui.is_rect_visible(rect){
-        let (hover,press)=button_state(ui,t,&response,enabled);
-        let r=Rect::from_center_size(rect.center()-Vec2::new(0.0,hover),rect.size()*(1.0-0.025*press));
-        let mut painter=ui.painter().clone();
-        if !enabled{painter.multiply_opacity(0.48);}
-        let radius=CornerRadius::same(6);
-        painter.rect(r,radius,motion::mix(t.p.tint,t.p.tint_hover,hover),Stroke::new(1.0,motion::mix(t.p.line_strong,t.p.accent.gamma_multiply(0.4),hover)),egui::StrokeKind::Inside);
-        painter.add(glass::rims(r,6.0,t.p.rim.gamma_multiply(1.0-hover),Color32::TRANSPARENT));
-        painter.galley(r.center()-galley.size()*0.5-Vec2::new(0.0,BUTTON_TEXT_LIFT),galley.clone(),t.p.ink);
-        glass::register(ui.ctx(),r,false);
-        focus_ring(ui,t,&response,r,6.0);
-    }
-    response
-}
+/// The one strong call to action in a group, fitted to its label.
+pub fn primary(ui:&mut Ui,t:&Theme,text:&str,enabled:bool)->Response{button(ui,t,text,enabled,Look::PRIMARY)}
+
+/// Every other action, fitted to its label.
+pub fn secondary(ui:&mut Ui,t:&Theme,text:&str,enabled:bool)->Response{button(ui,t,text,enabled,Look::SECONDARY)}
 
 /// The label of a [`text_link`]: the words and the trailing glyph, as the web text has them.
 pub fn text_link_galley(ui:&Ui,t:&Theme,text:&str,glyph:char)->std::sync::Arc<egui::Galley>{
@@ -182,43 +263,49 @@ pub fn text_link(ui:&mut Ui,t:&Theme,text:&str,glyph:char,height:f32,enabled:boo
     response.widget_info(||info.clone());
     if ui.is_rect_visible(rect){
         let mut painter=ui.painter().clone();
-        if !enabled{painter.multiply_opacity(0.45);}
+        if !enabled{painter.multiply_opacity(theme::DISABLED);}
         let pos=Pos2::new(rect.left(),rect.center().y-galley.size().y*0.5-1.0);
         let baseline=galley.rows.first().and_then(|row|row.row.glyphs.first().map(|g|row.pos.y+g.pos.y)).unwrap_or(galley.size().y*0.8);
         let y=(pos.y+baseline+4.0).round()+0.5;
         painter.line_segment([Pos2::new(rect.left(),y),Pos2::new(rect.right(),y)],Stroke::new(1.0,t.p.ink));
         painter.galley(pos,galley,t.p.ink);
         // The ring hugs the text: 28 points tall whatever the hit height.
-        focus_ring(ui,t,&response,rect.shrink2(Vec2::new(0.0,((height-28.0)*0.5).max(0.0))),4.0);
+        focus_ring(ui,t,&response,rect.shrink2(Vec2::new(0.0,((height-28.0)*0.5).max(0.0))),radius::CONTROL);
     }
     if enabled{response.on_hover_cursor(egui::CursorIcon::PointingHand)}else{response}
 }
 
-/// Keyboard focus: a 2-px ring 3 points outside the control.
+/// The gap between a control and its keyboard focus ring.
+const RING_GAP:f32=3.0;
+
+/// Keyboard focus: a 2-px ring 3 points outside the control, concentric with it (its radius plus the gap). It shows
+/// at once and never animates (tabbing is repeated many times a day).
 pub fn focus_ring(ui:&Ui,t:&Theme,response:&Response,rect:Rect,radius:f32){
     if response.has_focus(){
-        ui.painter().rect_stroke(rect.expand(3.0),CornerRadius::same((radius+3.0).min(255.0) as u8),Stroke::new(2.0,t.p.accent),egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(RING_GAP),radius::cr(radius+RING_GAP),Stroke::new(2.0,t.p.accent),egui::StrokeKind::Outside);
     }
 }
 
-/// An inline message; errors explain what happened and what to do. Radius 8, padding 12, 1-px border.
+/// An inline message; errors explain what happened and what to do. The box shape, a 1-px border and `space::BLOCK`
+/// from the outer edge to the text on every side.
 pub fn notice(ui:&mut Ui,t:&Theme,tone:Tone,text:&str){
     if text.is_empty(){return;}
     let (fill,border,ink)=tone_colors(t,tone);
     let fill=if tone==Tone::Neutral{t.p.soft}else{fill};
-    Frame::new().fill(fill).stroke(Stroke::new(1.0,border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(12))
+    Frame::new().fill(fill).stroke(Stroke::new(1.0,border)).corner_radius(radius::cr(radius::BOX)).inner_margin(Margin::same((space::BLOCK-1.0) as i8))
         .show(ui,|ui|{ui.set_width(ui.available_width());ui.label(RichText::new(text).size(12.0).line_height(Some(20.0)).color(ink));});
 }
 
 /// A page's opening: eyebrow, a large title ending in an accent full stop, a lead paragraph on the right (max 370
-/// wide), and a rule. It drifts up and fades as the page scrolls.
+/// wide), and a rule. It fades as the page scrolls, and drifts up with it unless motion is reduced.
 pub fn page_header(ui:&mut Ui,t:&Theme,eyebrow:&str,title:&str,lead:&str){
     let q=if t.motion{motion::drift(ui.ctx())}else{0.0};
+    let m=if t.moves(){q}else{0.0};
     let lead_text=||RichText::new(lead).size(13.0).line_height(Some(22.75)).color(t.p.muted);
     // CSS has no item spacing: every gap below is exact.
     let spacing=ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y=0.0;
-    motion::shifted_scaled(ui,1.0-0.7*q,Vec2::new(0.0,-64.0*q),1.0-0.015*q,|ui|{
+    motion::shifted_scaled(ui,1.0-0.7*q,Vec2::new(0.0,-64.0*m),1.0-0.015*m,|ui|{
         // The old pages put the eyebrow's capitals at y 169, the title at 201 and the rule at 276 (all four workspace
         // pages): 29 of padding, then the eyebrow in its CSS line box (11 px × 1.5), 12 to the title. The eyebrow box
         // starts a point higher, with the point given back below it: egui sets Inter about a point lower in a line box
@@ -233,16 +320,17 @@ pub fn page_header(ui:&mut Ui,t:&Theme,eyebrow:&str,title:&str,lead:&str){
             ui.label(headline(t,title,size::PAGE,true));
         }).response.rect;
         if wide{
-            // The lead sits on the right, at most 370 wide, bottom-aligned with the title.
+            // The lead sits on the right, at most 370 wide, bottom-aligned with the title and flush with the rule's
+            // right end (the same edge the panels below end on).
             let column=Rect::from_min_max(Pos2::new(top.x+width-LEAD,top.y),Pos2::new(top.x+width,left.bottom()));
-            ui.new_child(egui::UiBuilder::new().max_rect(column).layout(Layout::bottom_up(Align::Min))).label(lead_text());
+            ui.new_child(egui::UiBuilder::new().max_rect(column).layout(Layout::bottom_up(Align::Max))).label(lead_text());
         }else if !lead.is_empty(){ui.add_space(8.0);ui.label(lead_text());}
         ui.add_space(26.0);
     });
     rule(ui,t);
-    // `margin-bottom: 20px`. egui adds item spacing after a widget, not before the next one, and `add_space` adds
-    // none, so the page's own spacing does not add to this.
-    ui.add_space(20.0);
+    // The page gutter, as between the panels below. egui adds item spacing after a widget, not before the next one,
+    // and `add_space` adds none, so the page's own spacing does not add to this.
+    ui.add_space(space::GUTTER);
     ui.spacing_mut().item_spacing.y=spacing;
 }
 
@@ -264,39 +352,73 @@ pub fn rule_colored(ui:&mut Ui,color:Color32){
     ui.painter().hline(rect.x_range(),rect.center().y,Stroke::new(1.0,color));
 }
 
-/// A segmented glass pill (analysis mode, input source). The checked option gets the iris-tinted fill, an inner accent
-/// ring and a soft drop; changes fade over .5 s. Returns true when the choice changed.
+/// The segmented pill's geometry: 44 tall, the options 4 in from the outer edge (border included) and 4 apart, so the
+/// thumb's pill is concentric with the track's.
+const SEG_H:f32=44.0;const SEG_INSET:f32=space::XS;const SEG_GAP:f32=space::XS;
+
+/// A segmented glass pill (analysis mode, input source). One thumb (the iris-tinted fill, an inner accent ring and a
+/// soft drop) glides to the checked option on a critically damped spring, so it shows where the choice went and can be
+/// redirected mid-glide; with reduced motion it fades in place instead. Returns true when the choice changed.
 pub fn segmented<T:PartialEq+Copy>(ui:&mut Ui,t:&Theme,id:&str,value:&mut T,options:&[(T,&str)])->bool{
     let mut changed=false;
-    let galleys:Vec<_>=options.iter().map(|(option,label)|{
-        let family=if *value==*option{theme::semibold()}else{theme::medium()};
-        // A placeholder colour, so `painter.galley` below can fade unselected labels to muted (a fixed colour set at
-        // layout would win over it).
-        ui.painter().layout_no_wrap(label.to_string(),FontId::new(13.0,family),Color32::PLACEHOLDER)
-    }).collect();
-    let widths:Vec<f32>=galleys.iter().map(|g|g.size().x+32.0).collect();
-    // CSS: a 1-px border, 4 of padding, 34-tall options 3 apart (44 tall).
-    let total=Vec2::new(widths.iter().sum::<f32>()+3.0*(options.len().saturating_sub(1)) as f32+10.0,44.0);
+    let option_h=SEG_H-2.0*SEG_INSET;
+    // Each option is as wide as its SemiBold label, so the row keeps its layout whichever option is checked. The label
+    // has a placeholder colour, so `painter.galley` below can blend it (a fixed colour set at layout would win).
+    let font=|on:bool|FontId::new(13.0,if on{theme::semibold()}else{theme::medium()});
+    let widths:Vec<f32>=options.iter().map(|(_,label)|ui.painter().layout_no_wrap(label.to_string(),font(true),Color32::PLACEHOLDER).size().x+2.0*space::L).collect();
+    let total=Vec2::new(widths.iter().sum::<f32>()+SEG_GAP*(options.len().saturating_sub(1)) as f32+2.0*SEG_INSET,SEG_H);
     let (outer,_)=ui.allocate_exact_size(total,Sense::hover());
+    let control=ui.scope_id().with(id);
     let painter=ui.painter().clone();
     painter.add(glass::pill(outer,t.p.tint,Stroke::new(1.0,t.p.glass_line)));
-    painter.add(glass::rims(outer,22.0,t.p.rim,Color32::TRANSPARENT));
-    let mut x=outer.left()+5.0;
-    for (i,((option,label),galley)) in options.iter().zip(galleys).enumerate(){
-        let rect=Rect::from_min_size(Pos2::new(x,outer.top()+5.0),Vec2::new(widths[i],34.0));x+=widths[i]+3.0;
-        let response=ui.interact(rect,ui.scope_id().with((id,i)),Sense::click());
-        let selected=*value==*option;
-        response.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,true,selected,*label));
-        if response.clicked()&&!selected{*value=*option;changed=true;}
-        let on=motion::approach(ui.ctx(),response.id.with("on"),if *value==*option{1.0}else{0.0},t.tween(0.5));
-        if on>0.0{
-            painter.add(glass::drop_shadow(rect,17.0,[0.0,6.0],16.0,-8.0,Color32::from_rgba_unmultiplied(30,34,90,(0.35*255.0*on) as u8)));
-            painter.add(glass::pill(rect,t.p.seg_checked.gamma_multiply(on),Stroke::new(1.0,t.p.accent.gamma_multiply(0.65*on))));
-            painter.add(glass::rims(rect,17.0,t.p.rim.gamma_multiply(on),Color32::TRANSPARENT));
+    painter.add(glass::rims(outer,radius::pill(SEG_H),t.p.rim,Color32::TRANSPARENT));
+    // The option rects, and the checked one (after this frame's click).
+    let mut rects=Vec::with_capacity(options.len());
+    let mut x=outer.left()+SEG_INSET;
+    for w in &widths{rects.push(Rect::from_min_size(Pos2::new(x,outer.top()+SEG_INSET),Vec2::new(*w,option_h)));x+=w+SEG_GAP;}
+    let responses:Vec<Response>=rects.iter().enumerate().map(|(i,rect)|ui.interact(*rect,control.with(i),Sense::click())).collect();
+    for (response,(option,_)) in responses.iter().zip(options){if response.clicked()&&*value!=*option{*value=*option;changed=true;}}
+    let checked=options.iter().position(|(option,_)|*value==*option);
+    // Hover: the nav tray's own hover pill. Where muted and ink are the same colour (Modern light), it is the only cue.
+    let hover_pill=t.p.muted==t.p.ink;
+    for (i,response) in responses.iter().enumerate(){
+        if !hover_pill||Some(i)==checked{continue;}
+        let h=motion::approach(ui.ctx(),response.id.with("hover"),if response.hovered(){1.0}else{0.0},t.tween(tokens::HOVER));
+        if h>0.0{painter.add(glass::pill(rects[i],t.p.hover_tint.gamma_multiply(h),Stroke::NONE));}
+    }
+    // The thumb: its offset in the track and its width each on a spring in points, retargeted from where they are (in
+    // the track, so scrolling or resizing moves it with the control at once). Without movement (reduced motion, power
+    // saver) it fades out where it was and in where it goes, and the springs wait on the checked option.
+    let mut thumbs:Vec<(Rect,f32)>=Vec::with_capacity(2);
+    if let Some(i)=checked{
+        let target=rects[i];let snap=!t.moves();
+        let dx=target.left()-outer.left();
+        let x=motion::spring_points(ui.ctx(),control.with("thumb_x"),dx,dx,tokens::THUMB,snap);
+        let w=motion::spring_points(ui.ctx(),control.with("thumb_w"),target.width(),target.width(),tokens::THUMB,snap);
+        if !snap{thumbs.push((Rect::from_min_size(Pos2::new(outer.left()+x,target.top()),Vec2::new(w,option_h)),1.0));}
+    }
+    if !t.moves(){
+        for (i,rect) in rects.iter().enumerate(){
+            let on=motion::approach(ui.ctx(),control.with(("thumb_on",i)),if Some(i)==checked{1.0}else{0.0},t.tween(tokens::SELECT));
+            if on>0.0{thumbs.push((*rect,on));}
         }
-        let ink=motion::mix(t.p.muted,t.p.ink,on.max(if response.hovered(){1.0}else{0.0}));
+    }
+    let r=radius::pill(option_h);
+    for (rect,on) in &thumbs{
+        let (rect,on)=(*rect,*on);
+        painter.add(glass::drop_shadow(rect,r,[0.0,6.0],16.0,-8.0,Color32::from_rgba_unmultiplied(30,34,90,(0.35*255.0*on) as u8)));
+        painter.add(glass::pill(rect,t.p.seg_checked.gamma_multiply(on),Stroke::new(1.0,t.p.accent.gamma_multiply(0.65*on))));
+        painter.add(glass::rims(rect,r,t.p.rim.gamma_multiply(on),Color32::TRANSPARENT));
+    }
+    for (i,((_,label),response)) in options.iter().zip(&responses).enumerate(){
+        let rect=rects[i];let selected=Some(i)==checked;
+        response.widget_info(||egui::WidgetInfo::selected(egui::Role::RadioButton,true,selected,*label));
+        // The label's ink follows how much of a thumb covers it, so it brightens as the thumb arrives.
+        let cover=thumbs.iter().map(|(th,on)|on*(th.intersect(rect).width().max(0.0)/rect.width())).fold(0.0f32,f32::max);
+        let ink=motion::mix(t.p.muted,t.p.ink,cover.max(if response.hovered(){1.0}else{0.0}));
+        let galley=ui.painter().layout_no_wrap(label.to_string(),font(selected),Color32::PLACEHOLDER);
         painter.galley(rect.center()-galley.size()*0.5,galley,ink);
-        focus_ring(ui,t,&response,rect,17.0);
+        focus_ring(ui,t,response,rect,radius::pill(option_h));
     }
     changed
 }
@@ -424,18 +546,20 @@ pub fn chip(ui:&mut Ui,t:&Theme,label:&str,selected:bool,enabled:bool)->Response
     let (rect,response)=ui.allocate_exact_size(size,if enabled{Sense::click()}else{Sense::hover()});
     response.widget_info(||egui::WidgetInfo::selected(egui::Role::CheckBox,enabled,selected,label));
     if ui.is_rect_visible(rect){
-        let hover=motion::approach(ui.ctx(),response.id.with("hover"),if enabled&&response.hovered(){1.0}else{0.0},t.tween(0.55));
-        let on=motion::approach(ui.ctx(),response.id.with("on"),if selected{1.0}else{0.0},t.tween(0.45));
-        let tick=motion::approach(ui.ctx(),response.id.with("tick"),if selected{1.0}else{0.0},t.tween(0.5));
-        let r=rect.translate(Vec2::new(0.0,-2.0*hover));
+        let (hover,_)=press_state(ui,t,&response,enabled);
+        let on=motion::approach(ui.ctx(),response.id.with("on"),if selected{1.0}else{0.0},t.tween(tokens::SELECT));
+        // The tick pops (a slight overshoot); without movement it only fades.
+        let tick=motion::approach(ui.ctx(),response.id.with("tick"),if selected{1.0}else{0.0},t.tween(0.3));
+        let r=rect.translate(Vec2::new(0.0,if t.moves(){-2.0*hover}else{0.0}));
+        let pill_r=radius::pill(r.height());
         let mut painter=ui.painter().clone();
-        if !enabled{painter.multiply_opacity(0.5);}
-        if on>0.0{painter.add(glass::drop_shadow(r,r.height()/2.0,[0.0,14.0],30.0,-18.0,t.p.accent_strong.gamma_multiply(0.7*on*if t.dark{0.6}else{1.0})));}
+        if !enabled{painter.multiply_opacity(theme::DISABLED);}
+        if on>0.0{painter.add(glass::drop_shadow(r,pill_r,[0.0,14.0],30.0,-18.0,t.p.accent_strong.gamma_multiply(0.7*on*if t.dark{0.6}else{1.0})));}
         let fill=motion::mix(motion::mix(t.p.tint,t.p.tint_hover,hover),motion::mix(t.p.chip_on,t.p.chip_hover,hover),on);
         let border=motion::mix(motion::mix(t.p.glass_line,t.p.accent.gamma_multiply(0.4),hover),t.p.accent.gamma_multiply(0.55+0.05*hover),on);
         painter.add(glass::pill(r,fill,Stroke::new(1.0,border)));
         if on>0.0{painter.add(glass::pill(r.shrink(1.0),Color32::TRANSPARENT,Stroke::new(1.0,t.p.accent.gamma_multiply(0.4*on))));}
-        painter.add(glass::rims(r,20.0,t.p.rim,Color32::TRANSPARENT));
+        painter.add(glass::rims(r,pill_r,t.p.rim,Color32::TRANSPARENT));
         let mark=Pos2::new(r.left()+EDGE+9.0,r.center().y);
         if on<1.0{
             // CSS: 18 across including its 1.5-px border, which Chromium snaps to one device pixel. egui centres a
@@ -445,25 +569,24 @@ pub fn chip(ui:&mut Ui,t:&Theme,label:&str,selected:bool,enabled:bool)->Response
         if on>0.0{
             painter.circle_filled(mark,13.0,t.p.accent.gamma_multiply(0.18*on));
             painter.add(motion::gradient_rect(Rect::from_center_size(mark,Vec2::splat(18.0)),9.0,135.0,&[(0.0,Color32::from_rgb(0x70,0x76,0xdd).gamma_multiply(on)),(1.0,t.p.accent_strong.gamma_multiply(on))]));
-            let k=motion::pop(tick);
-            if k>0.0{
-                let s=10.0*k;let rot=(-20.0f32*(1.0-tick)).to_radians();
+            let k=if t.moves(){motion::pop(tick)}else{1.0};
+            if k>0.0&&tick>0.0{
+                let s=10.0*k;let rot=if t.moves(){(-20.0f32*(1.0-tick)).to_radians()}else{0.0};
                 let pts:Vec<Pos2>=[(14.0,52.0),(0.0,66.0),(38.0,100.0),(100.0,26.0),(86.0,12.0),(37.0,72.0)].iter().map(|(x,y)|{
                     let v=Vec2::new((x/100.0-0.5)*s,(y/100.0-0.56)*s);mark+Vec2::new(v.x*rot.cos()-v.y*rot.sin(),v.x*rot.sin()+v.y*rot.cos())
                 }).collect();
-                painter.add(tick_shape(pts));
+                painter.add(tick_shape(pts,Color32::WHITE.gamma_multiply(if t.moves(){1.0}else{tick})));
             }
         }
-        let ink=if enabled{t.p.ink}else{t.p.quiet};
-        painter.galley(Pos2::new(r.left()+EDGE+18.0+10.0,r.center().y-galley.size().y*0.5),galley,ink);
-        focus_ring(ui,t,&response,r,20.0);
+        // Disabled is the opacity alone (the label keeps its ink, as every disabled control does).
+        painter.galley(Pos2::new(r.left()+EDGE+18.0+10.0,r.center().y-galley.size().y*0.5),galley,t.p.ink);
+        focus_ring(ui,t,&response,r,pill_r);
     }
     response
 }
 
 /// The chip tick as two convex quads (the CSS polygon is a concave check mark).
-fn tick_shape(p:Vec<Pos2>)->Shape{
-    let white=Color32::WHITE;
+fn tick_shape(p:Vec<Pos2>,white:Color32)->Shape{
     Shape::Vec(vec![
         Shape::convex_polygon(vec![p[0],p[1],p[2],p[5]],white,Stroke::NONE),
         Shape::convex_polygon(vec![p[5],p[2],p[3],p[4]],white,Stroke::NONE),
@@ -537,10 +660,11 @@ pub fn signed_bar(ui:&mut Ui,t:&Theme,label:&str,detail:&str,value:f64,scale:f64
     });
     let (rect,response)=ui.allocate_exact_size(Vec2::new(width,5.0),Sense::hover());
     let painter=ui.painter();
-    painter.rect_filled(rect,CornerRadius::same(3),t.p.soft);
+    let round=radius::cr(radius::pill(rect.height()));
+    painter.rect_filled(rect,round,t.p.soft);
     let share=if scale>0.0{(value.abs()/scale).clamp(0.0,1.0) as f32}else{0.0};
     let color=if value>=0.0{t.p.positive}else{t.p.negative};
-    if share>0.0{painter.rect_filled(Rect::from_min_size(rect.min,Vec2::new(rect.width()*share,rect.height())),CornerRadius::same(3),color);}
+    if share>0.0{painter.rect_filled(Rect::from_min_size(rect.min,Vec2::new((rect.width()*share).max(rect.height()),rect.height())),round,color);}
     response.on_hover_text(format!("{label}: {value:+.6}"));
     if !detail.is_empty(){ui.label(RichText::new(detail).size(11.5).color(t.p.muted));}
     ui.add_space(4.0);
@@ -584,9 +708,10 @@ pub fn segments(ui:&mut Ui,t:&Theme,parts:&[u64],filled:u64){
     for bytes in parts{
         let w=usable*(*bytes as f32/total as f32);
         let segment=Rect::from_min_size(Pos2::new(x,rect.top()),Vec2::new(w,rect.height()));
-        painter.rect_filled(segment,CornerRadius::same(5),t.p.soft.gamma_multiply(1.6));
+        let round=radius::cr(radius::pill(segment.height()));
+        painter.rect_filled(segment,round,t.p.soft.gamma_multiply(1.6));
         let share=((filled.saturating_sub(start)) as f32/(*bytes).max(1) as f32).clamp(0.0,1.0);
-        if share>0.0{painter.rect_filled(Rect::from_min_size(segment.min,Vec2::new(w*share,segment.height())),CornerRadius::same(5),t.p.accent);}
+        if share>0.0{painter.rect_filled(Rect::from_min_size(segment.min,Vec2::new((w*share).max(segment.height()).min(w),segment.height())),round,t.p.accent);}
         x+=w+gap;start+=bytes;
     }
 }
@@ -637,14 +762,15 @@ pub fn crescent(c:Pos2,big:f32,offset:Vec2,small:f32,color:Color32)->Shape{
     Shape::Vec(vec![Shape::mesh(mesh),Shape::Path(PathShape::closed_line(outline,Stroke::new(0.8,color)))])
 }
 
-/// A round glass icon button with a tooltip (38 px; on hover it grows to 1.06).
+/// A round glass icon button with a tooltip (38 px; on hover it grows to 1.06, a press takes it to .98).
 pub fn icon_button(ui:&mut Ui,t:&Theme,icon:Icon,tooltip:&str)->Response{
     let (rect,response)=ui.allocate_exact_size(Vec2::splat(38.0),Sense::click());
     // The tooltip doubles as the accessible name, since the button has no visible text.
     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,tooltip));
     if ui.is_rect_visible(rect){
-        let (hover,press)=button_state(ui,t,&response,true);
-        let r=Rect::from_center_size(rect.center(),rect.size()*(1.0+0.06*hover-0.08*press));
+        let (hover,press)=press_state(ui,t,&response,true);
+        let grow=if t.moves(){1.0+0.06*hover-0.08*press}else{1.0};
+        let r=Rect::from_center_size(rect.center(),rect.size()*grow);
         ui.painter().add(glass::shapes(r,r.width()*0.5,t,Depth::Control,None));
         glass::register(ui.ctx(),r,false);
         paint_icon(ui.painter(),Rect::from_center_size(r.center(),Vec2::splat(20.0)),icon,t.p.ink,Color32::TRANSPARENT);

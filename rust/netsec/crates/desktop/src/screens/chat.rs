@@ -2,8 +2,8 @@
 //! `chatNavigation.ts` (useOpenChat). The rules and their tests live in `logic::chat`; this file makes the runtime
 //! calls (always through the bridge, never on the UI thread) and draws the conversation.
 use super::Cx;
-use crate::{bridge::Task,glass,logic::chat::{self as rules,Generation,Item,Next,Reveal,Watch},motion,theme::{self,size,Theme},widgets::{self,Tone}};
-use egui::{text::{LayoutJob,TextFormat},Align,Color32,CornerRadius,FontId,Frame,Key,KeyboardShortcut,Layout,Margin,Modifiers,Pos2,Rect,RichText,Sense,Stroke,StrokeKind,Ui,Vec2};
+use crate::{bridge::Task,logic::chat::{self as rules,Generation,Item,Next,Reveal,Watch},motion,theme::{self,size,radius,space,Theme},widgets::{self,Tone}};
+use egui::{text::{LayoutJob,TextFormat},Align,Color32,CornerRadius,FontId,Key,KeyboardShortcut,Layout,Margin,Modifiers,Pos2,Rect,RichText,Sense,Stroke,StrokeKind,Ui,Vec2};
 use netsec_runtime::service::{self,ChatMessage,ChatReset,Failure};
 use serde_json::{Map,Value};
 use std::time::Duration;
@@ -327,16 +327,16 @@ impl Conversation{
         // Every gap below is the CSS one (egui would add its item spacing between widgets).
         ui.spacing_mut().item_spacing.y=0.0;
         // `.evidence-chat` inside the Plain English card: 24 above, a hairline, 22 below.
-        ui.add_space(24.0);
+        ui.add_space(space::XL);
         let (rule,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),1.0),Sense::hover());
         ui.painter().rect_filled(rule,0.0,t.p.glass_line);
-        ui.add_space(22.0);
+        ui.add_space(space::XL);
 
         // Heading: the title (17 px SemiBold) over the pinned-evidence line, with [Clear chat][Close] on the right,
         // centred on them; the buttons move under the heading when the title block would be narrower than 220.
         let clear=if self.busy{"Cancel & clear"}else{"Clear chat"};
         let hint=if self.busy{"Stop the answer in progress and clear this discussion"}else{"Clear this discussion"};
-        let small=Look{height:40.0,pad:14.0,..Look::SECONDARY};
+        let small=Look::SECONDARY.tall(space::CONTROL_H_COMPACT);
         let label_width=|text:&str|ui.painter().layout_no_wrap(text.to_owned(),FontId::proportional(small.font),t.p.ink).size().x+2.0*small.pad+2.0;
         let buttons_width=(label_width(clear).ceil()+8.0+label_width("Close").ceil()).ceil();
         let mut buttons=|ui:&mut Ui|{
@@ -421,10 +421,10 @@ impl Conversation{
         fade_top(ui.ctx(),layer,first,transcript.inner_rect.top(),28.0*(transcript.state.clamped_offset().y/48.0).clamp(0.0,1.0));
 
         if self.context.is_some(){
-            // Suggestions (`.chat-suggestion`, secondary glass): r 18, padding 9×12, 11 px, 38 tall; 14 below the
-            // transcript, 8 apart. They brighten and turn iris on hover but do not lift.
+            // Suggestions (secondary glass pills): 11 px, the compact control height, 12 either side of the text; 14
+            // below the transcript, 8 apart. They brighten and turn iris on hover but do not lift.
             ui.add_space(14.0);
-            let chip=Look{font:11.0,height:38.0,pad:12.0,radius:18.0,lift:false,..Look::SECONDARY};
+            let chip=Look{font:11.0,height:space::CONTROL_H_COMPACT,pad:space::M-1.0,radius:radius::pill(space::CONTROL_H_COMPACT),lift:false,..Look::SECONDARY};
             ui.horizontal_wrapped(|ui|{
                 ui.spacing_mut().item_spacing=Vec2::new(8.0,8.0);
                 for suggestion in rules::SUGGESTIONS{
@@ -443,18 +443,20 @@ impl Conversation{
                 job.wrap.max_width=wrap;ui.fonts_mut(|f|f.layout_job(job))
             };
             let composer=egui::TextEdit::multiline(&mut self.question).id(id).desired_rows(3).desired_width(f32::INFINITY)
-                .char_limit(rules::MAX_QUESTION).margin(Margin::symmetric(14,12)).min_size(Vec2::new(0.0,76.0)).layouter(&mut layouter)
-                .hint_text(RichText::new("What does this XAI show? Why did this feature push the result?").size(MESSAGE).color(t.p.quiet))
+                .char_limit(rules::MAX_QUESTION).margin(Margin::symmetric((space::CONTROL_X-1.0) as i8,(space::M-1.0) as i8)).min_size(Vec2::new(0.0,76.0)).layouter(&mut layouter)
+                // egui 0.38 paints hints in the style's `weak_text_color` (the palette's placeholder), whatever colour the
+                // text carries.
+                .hint_text(RichText::new("What does this XAI show? Why did this feature push the result?").size(MESSAGE))
                 .return_key(KeyboardShortcut::new(Modifiers::SHIFT,Key::Enter));
             let response=ui.add_enabled(!locked,composer).labelled_by(label.id);
-            field_focus(ui,&t,&response,12.0);
+            field_focus(ui,&t,&response,radius::CONTROL);
             if response.has_focus()&&ui.input(|i|i.key_pressed(Key::Enter)&&!i.modifiers.shift){send=true;}
             if std::mem::take(&mut self.focus)&&!locked{response.request_focus();}
             rules::clamp_question(&mut self.question);
             ui.add_space(10.0);
             let count=format!("{}/{} \u{b7} Shift+Enter for a new line",self.question.chars().count(),rules::MAX_QUESTION);
             let ready=rules::sendable(&self.question).is_some()&&!locked;
-            let send_look=Look{height:42.0,min_width:150.0,center:true,..Look::PRIMARY}.arrow().on_inset();
+            let send_look=Look{height:space::CONTROL_H_COMPACT,min_width:150.0,center:true,..Look::PRIMARY}.arrow().on_inset();
             super::home::split_row(ui,send_look.height,|ui|{paragraph_text(ui,&count,size::SMALL,1.7,t.p.muted);},|ui|{
                 if button(ui,&t,"Ask locally",ready,send_look).on_hover_text("Ask the local language model about this evidence").clicked(){send=true;}
             });
@@ -544,11 +546,11 @@ impl Conversation{
     }
 }
 
-/// One cited evidence point (`.chat-citations span`): r 20, padding 4×8, soft fill, hairline, 10 px.
+/// One cited evidence point: a pill, soft fill, hairline, 10 px.
 fn citation(ui:&mut Ui,t:&Theme,text:&str)->egui::Response{
     let galley=ui.painter().layout_job(LayoutJob::single_section(text.to_owned(),TextFormat{font_id:FontId::proportional(10.0),color:t.p.ink,line_height:Some(15.0),..Default::default()}));
     let (rect,response)=ui.allocate_exact_size(galley.size()+Vec2::new(18.0,10.0),Sense::hover());
-    ui.painter().rect(rect,CornerRadius::same(20),t.p.soft,Stroke::new(1.0,t.p.line),StrokeKind::Inside);
+    ui.painter().rect(rect,radius::cr(radius::pill(rect.height())),t.p.soft,Stroke::new(1.0,t.p.line),StrokeKind::Inside);
     ui.painter().galley(rect.min+Vec2::new(9.0,5.0),galley,t.p.ink);
     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,true,text));
     response
@@ -562,12 +564,13 @@ fn heading_line(context:Option<&Value>,loading:bool)->String{
     let mut parts:Vec<&str>=line.rsplitn(3,", ").collect();parts.reverse();parts.join(" \u{b7} ")
 }
 
-/// A focused field (select, textarea): its border turns accent@.70 and a 4-px accent@.22 ring surrounds it.
+/// A focused field (select, textarea): its border turns accent@.70 and a 4-px accent@.22 ring surrounds it. Both take
+/// the field's own radius: epaint grows an outside stroke's radius by its width, so the ring stays concentric.
 pub(super) fn field_focus(ui:&Ui,t:&Theme,response:&egui::Response,radius:f32){
     if !response.has_focus(){return;}
     let painter=ui.painter();
-    painter.rect_stroke(response.rect,CornerRadius::same(radius as u8),Stroke::new(1.0,t.p.accent.gamma_multiply(0.7)),StrokeKind::Inside);
-    painter.rect_stroke(response.rect,CornerRadius::same((radius+4.0) as u8),Stroke::new(4.0,t.p.accent.gamma_multiply(0.22)),StrokeKind::Outside);
+    painter.rect_stroke(response.rect,radius::cr(radius),Stroke::new(1.0,t.p.accent.gamma_multiply(0.7)),StrokeKind::Inside);
+    painter.rect_stroke(response.rect,radius::cr(radius),Stroke::new(4.0,t.p.accent.gamma_multiply(0.22)),StrokeKind::Outside);
 }
 
 /// One run of answer text: a verified sentence, or a reply's whole text when it has no sentences. Template sentences
@@ -652,8 +655,8 @@ fn user_message(ui:&mut Ui,t:&Theme,text:&str){
     let size=inner+2.0*PAD+Vec2::splat(2.0);
     let (row,_)=ui.allocate_exact_size(Vec2::new(width,size.y),Sense::hover());
     let rect=Rect::from_min_size(Pos2::new(row.right()-size.x,row.top()),size);
-    let radius=CornerRadius{nw:16,ne:16,se:4,sw:16};
-    ui.painter().rect(rect,radius,t.p.soft,Stroke::new(1.0,t.p.line),StrokeKind::Inside);
+    let corners=CornerRadius{nw:radius::BOX as u8,ne:radius::BOX as u8,se:radius::CONTROL as u8,sw:radius::BOX as u8};
+    ui.painter().rect(rect,corners,t.p.soft,Stroke::new(1.0,t.p.line),StrokeKind::Inside);
     // The role, then the question 6 below it, in a child that does not move the transcript's cursor (the row is already
     // allocated). The role is a label node ahead of the question, so assistive technology hears who asked; the question
     // is selectable like React's DOM text.
@@ -715,15 +718,16 @@ fn role_galley(ui:&Ui,t:&Theme,role:&str)->std::sync::Arc<egui::Galley>{
         .into_galley(ui,Some(egui::TextWrapMode::Extend),f32::INFINITY,egui::TextStyle::Small)
 }
 
-/// An entrance keyframe set: duration and delay (s), the start's downward offset and scale (ease-soft, from opacity 0).
+/// An entrance: duration and delay (s), the start's downward offset and scale (ease_ui, from opacity 0). Nothing is
+/// blurred while it moves.
 #[derive(Clone,Copy)]
 pub(super) struct Entrance{seconds:f64,delay:f64,rise:f32,scale:f32}
-/// `focus-in` (messages): 0.85 s from 8 points down at scale .985 (its blur is not drawn).
-pub(super) const FOCUS_IN:Entrance=Entrance{seconds:0.85,delay:0.0,rise:8.0,scale:0.985};
-/// The evidence-chat panel's `focus-in`: 0.9 s.
-const PANEL_IN:Entrance=Entrance{seconds:0.9,..FOCUS_IN};
-/// `rise-in` (citations): 0.9 s, 0.6 s late, from 14 points down at scale .98.
-const RISE_IN:Entrance=Entrance{seconds:0.9,delay:0.6,rise:14.0,scale:0.98};
+/// `focus-in` (messages, verdicts, result cards): 0.35 s from 6 points down at scale .985.
+pub(super) const FOCUS_IN:Entrance=Entrance{seconds:0.35,delay:0.0,rise:6.0,scale:0.985};
+/// The evidence-chat panel's `focus-in`.
+const PANEL_IN:Entrance=FOCUS_IN;
+/// `rise-in` (citations): 0.40 s, 0.15 s after the answer, from 8 points down at scale .98.
+const RISE_IN:Entrance=Entrance{seconds:0.40,delay:0.15,rise:8.0,scale:0.98};
 
 /// Shapes painted by `add` enter as `e` describes, counted from the first frame `key` was drawn. Still when motion is
 /// off.
@@ -733,161 +737,22 @@ pub(super) fn enter<R>(ui:&mut Ui,t:&Theme,key:egui::Id,now:f64,e:Entrance,add:i
     let p=((now-born-e.delay)/e.seconds).clamp(0.0,1.0) as f32;
     if p>=1.0{return ui.scope(add).inner;}
     ui.ctx().request_repaint();
-    let k=motion::ease_soft(p);
+    let k=motion::ease_ui(p);
+    // Reduced motion or power saver: a fade in place.
+    if !t.moves(){return motion::shifted(ui,k,Vec2::ZERO,add);}
     motion::shifted_scaled(ui,k,Vec2::new(0.0,e.rise*(1.0-k)),e.scale+(1.0-e.scale)*k,add)
 }
 
-// ----- Glass controls at the old UI's measurements, shared by the chat and Live screening -----
+// ----- Glass controls, shared by the chat and Live screening -----
 
-/// How a glass button is drawn (glass.css). `primary`: the iris gradient, white SemiBold text and an accent glow;
-/// otherwise clear glass (tint fill, strong hairline, top rim). `width` fixes the width (full-width buttons);
-/// otherwise the label plus `pad` on each side, at least `min_width`. `arrow` draws the label's trailing "↗"; the
-/// accessible name stays the label without it. `lift`: hover raises it 1 point (buttons; not the suggestion chips).
-/// `inset`: it sits on an inset card rather than on the panel (what a disabled primary's faded label shows through).
-#[derive(Clone,Copy,Debug)]
-pub(super) struct Look{pub primary:bool,pub font:f32,pub height:f32,pub pad:f32,pub radius:f32,pub width:Option<f32>,pub min_width:f32,pub center:bool,pub arrow:bool,pub lift:bool,pub inset:bool}
-impl Look{
-    /// `.primary-button`: r 6, min-height 48, padding 12×15, 13 px SemiBold, left-aligned.
-    pub(super) const PRIMARY:Look=Look{primary:true,font:13.0,height:48.0,pad:15.0,radius:6.0,width:None,min_width:0.0,center:false,arrow:false,lift:true,inset:false};
-    /// `.secondary-button`: r 6, min-height 48, padding 12×17, 13 px Regular, centred.
-    pub(super) const SECONDARY:Look=Look{primary:false,font:13.0,height:48.0,pad:17.0,radius:6.0,width:None,min_width:0.0,center:true,arrow:false,lift:true,inset:false};
-    pub(super) const fn wide(self,width:f32)->Look{Look{width:Some(width),..self}}
-    pub(super) const fn tall(self,height:f32)->Look{Look{height,..self}}
-    pub(super) const fn arrow(self)->Look{Look{arrow:true,..self}}
-    pub(super) const fn on_inset(self)->Look{Look{inset:true,..self}}
-}
+pub(super) use crate::widgets::{Look,button};
 
-/// The surface under a button as the palette composes it: the page colour, the glass panel and, on an inset card, its
-/// tint. A disabled primary is faded as one layer, so this is what its label shows through. (The aurora under the glass
-/// tints the real surface a little; it has no single colour to take.)
-fn surface(t:&Theme,inset:bool)->Color32{
-    let over=|below:Color32,above:Color32|{let [r,g,b,a]=above.to_srgba_unmultiplied();below.lerp_to_gamma(Color32::from_rgb(r,g,b),a as f32/255.0)};
-    let panel=over(t.p.bg,t.p.panel);
-    if inset{over(panel,t.p.tint)}else{panel}
-}
+/// A mini-tag ("PASSIVE / LOCAL"): the neutral [`widgets::tag`].
+pub(super) fn mini_tag(ui:&mut Ui,t:&Theme,text:&str)->egui::Response{widgets::tag(ui,t,text,widgets::Tone::Neutral)}
 
-/// One glass button. Hover (0.45 s ease-out) lifts it 1 point and brightens it; a press scales it to .975 (0.12 s);
-/// disabled draws it at 48 % opacity without hover.
-pub(super) fn button(ui:&mut Ui,t:&Theme,text:&str,enabled:bool,look:Look)->egui::Response{
-    let family=if look.primary{theme::semibold()}else{egui::FontFamily::Proportional};
-    let shown=if look.arrow{format!("{text} \u{2197}")}else{text.to_owned()};
-    // The colour is set on the text itself: a galley laid out without one takes the theme's ink, which `galley`'s
-    // fallback colour does not override. The 1.5 line box is the CSS one, so the label centres as it did there.
-    let galley=egui::WidgetText::from(RichText::new(shown).family(family).size(look.font).line_height(Some(look.font*1.5)).color(if look.primary{Color32::WHITE}else{t.p.ink}))
-        .into_galley(ui,Some(egui::TextWrapMode::Extend),f32::INFINITY,egui::TextStyle::Button);
-    let width=look.width.unwrap_or((galley.size().x+2.0*look.pad+2.0).ceil().max(look.min_width));
-    let (rect,response)=ui.allocate_exact_size(Vec2::new(width,look.height),if enabled{Sense::click()}else{Sense::hover()});
-    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,enabled,text));
-    if ui.is_rect_visible(rect){
-        let ctx=ui.ctx().clone();
-        let hover=motion::approach(&ctx,response.id.with("hover"),if enabled&&(response.hovered()||response.has_focus()){1.0}else{0.0},t.tween(0.45));
-        let down=enabled&&response.is_pointer_button_down_on();
-        let press=motion::approach(&ctx,response.id.with("press"),if down{1.0}else{0.0},t.tween(if down{0.12}else{0.45}));
-        let r=Rect::from_center_size(rect.center()-Vec2::new(0.0,if look.lift{hover}else{0.0}),rect.size()*(1.0-0.025*press));
-        let mut painter=ui.painter().clone();
-        if !enabled{painter.multiply_opacity(0.48);}
-        let radius=look.radius;
-        if look.primary{
-            // `0 12px 26px -14px accent@.8`, on hover `0 16px 32px -14px accent@.9`: drawn outside the button only.
-            painter.add(outer_shadow(r,radius,Vec2::new(0.0,12.0+4.0*hover),26.0+6.0*hover,-14.0,t.p.accent_strong.gamma_multiply(0.8+0.1*hover)));
-            let stops:Vec<(f32,Color32)>=theme::PRIMARY.iter().zip(theme::PRIMARY_HOVER.iter()).map(|((a,ca),(b,cb))|(a+(b-a)*hover,motion::mix(*ca,*cb,hover))).collect();
-            painter.add(motion::gradient_rect(r,radius,135.0,&stops));
-            painter.add(glass::rims(r,radius,Color32::from_white_alpha((76.0+13.0*hover) as u8),Color32::from_black_alpha((38.0*(1.0-hover)) as u8)));
-        }else{
-            painter.rect(r,CornerRadius::same(radius as u8),motion::mix(t.p.tint,t.p.tint_hover,hover),
-                Stroke::new(1.0,motion::mix(t.p.line_strong,t.p.accent.gamma_multiply(0.4),hover)),StrokeKind::Inside);
-            painter.add(glass::rims(r,radius,t.p.rim.gamma_multiply(1.0-hover),Color32::TRANSPARENT));
-            glass::register(&ctx,r,false);
-        }
-        let x=if look.center{r.center().x-galley.size().x*0.5}else{r.left()+1.0+look.pad};
-        // Chrome sets button text about 2 points higher than egui centres the same line box (measured on the old
-        // screenshots at 46 and 48 points tall).
-        let at=Pos2::new(x,r.center().y-galley.size().y*0.5-(look.font*0.15).round());
-        if look.primary{
-            // White on the iris: egui's light-theme glyph atlas maps coverage to alpha linearly, which leaves light text
-            // on a dark fill thin (the dark theme uses 2c − c²). Two passes give 2c − c² in the light theme too.
-            let passes=if t.dark{1}else{2};
-            if enabled{for _ in 0..passes{painter.galley(at,galley.clone(),Color32::WHITE);}}
-            else{
-                // CSS fades the button as one layer, so its white text lands on the surface below at 48 %, not on the
-                // faded fill.
-                let ink=surface(t,look.inset).lerp_to_gamma(Color32::WHITE,0.48);
-                for _ in 0..passes{ui.painter().galley_with_override_text_color(at,galley.clone(),ink);}
-            }
-        }else{painter.galley(at,galley,t.p.ink);}
-        widgets::focus_ring(ui,t,&response,r,radius);
-    }
-    response
-}
-
-/// A CSS `box-shadow: x y blur spread color` drawn only outside `rect` (rounded by `radius`), as `glass::drop_shadow`
-/// does, but with vertices every 16 points along the straight edges as well as round the corners. A wide button's
-/// glow (spread −14) fades out towards its corners; with vertices only there, the faint corner value would be
-/// stretched along the whole bottom edge.
-fn outer_shadow(rect:Rect,radius:f32,offset:Vec2,blur:f32,spread:f32,color:Color32)->egui::Shape{
-    fn erf(x:f32)->f32{
-        // Abramowitz and Stegun 7.1.26 (error below 1.5e-7).
-        let t=1.0/(1.0+0.327_591_1*x.abs());
-        let y=1.0-(((((1.061_405_4*t-1.453_152_0)*t)+1.421_413_7)*t-0.284_496_74)*t+0.254_829_6)*t*(-x*x).exp();
-        y.copysign(x)
-    }
-    let shadow=rect.translate(offset).expand(spread);
-    let k=1.0/((blur/2.0).max(0.01)*std::f32::consts::SQRT_2);
-    let axis=|v:f32,a:f32,b:f32|if a>=b{0.0}else{0.5*(erf((v-a)*k)-erf((v-b)*k))};
-    let strength=|p:Pos2|axis(p.x,shadow.left(),shadow.right())*axis(p.y,shadow.top(),shadow.bottom());
-    let reach=offset.x.abs().max(offset.y.abs())+spread.max(0.0)+1.5*blur;
-    let r=radius.clamp(0.0,rect.width().min(rect.height())/2.0);
-    let inner=rect.shrink(r);
-    // The outline as (point on the inner rect, outward direction): each corner's quarter arc, then the straight edge
-    // to the next corner.
-    let corners=[(inner.right_top(),-90.0f32),(inner.right_bottom(),0.0),(inner.left_bottom(),90.0),(inner.left_top(),180.0)];
-    let mut outline=Vec::new();
-    for (i,(centre,start)) in corners.iter().enumerate(){
-        let dir=|degrees:f32|Vec2::angled(degrees.to_radians());
-        for s in 0..=8{outline.push((*centre,dir(start+90.0*s as f32/8.0)));}
-        let next=corners[(i+1)%4].0;
-        let pieces=((next-*centre).length()/16.0).ceil().max(1.0) as usize;
-        for s in 1..pieces{outline.push((*centre+(next-*centre)*(s as f32/pieces as f32),dir(start+90.0)));}
-    }
-    let steps:Vec<f32>=[0.0f32,1.5,4.0,8.0,13.0,20.0,29.0,40.0,54.0,70.0].into_iter().filter(|d|*d<reach).chain(std::iter::once(reach)).collect();
-    let mut mesh=egui::Mesh::default();
-    for d in &steps{
-        for (base,dir) in &outline{let pos=*base+*dir*(r+d);mesh.colored_vertex(pos,color.gamma_multiply(strength(pos)));}
-    }
-    let ring=outline.len() as u32;
-    for step in 0..steps.len() as u32-1{
-        for i in 0..ring{
-            let (a,b)=(step*ring+i,step*ring+(i+1)%ring);
-            mesh.add_triangle(a,b,b+ring);mesh.add_triangle(a,b+ring,a+ring);
-        }
-    }
-    egui::Shape::mesh(mesh)
-}
-
-/// A mini-tag ("PASSIVE / LOCAL"): r 4, padding 4×7, glass-tint fill without a border, 9 px upper case with .5-px
-/// tracking, muted.
-pub(super) fn mini_tag(ui:&mut Ui,t:&Theme,text:&str)->egui::Response{
-    let galley=egui::WidgetText::from(RichText::new(text.to_uppercase()).size(9.0).extra_letter_spacing(0.5).line_height(Some(13.5)).color(t.p.muted))
-        .into_galley(ui,Some(egui::TextWrapMode::Extend),f32::INFINITY,egui::TextStyle::Small);
-    let (rect,response)=ui.allocate_exact_size(galley.size()+Vec2::new(14.0,8.0),Sense::hover());
-    ui.painter().rect_filled(rect,CornerRadius::same(4),t.p.tint);
-    ui.painter().galley(rect.min+Vec2::new(7.0,4.0),galley,t.p.muted);
-    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,true,text));
-    response
-}
-
-/// An inset glass card (`.insight-card` r 9 padding 24, `.result-item` r 9 padding 16): tint fill, a 1-px glass
-/// hairline and the top rim. Pass `fill` to stretch it to that content height.
-pub(super) fn inset_card<R>(ui:&mut Ui,t:&Theme,pad:i8,add:impl FnOnce(&mut Ui)->R)->R{
-    let slot=ui.painter().add(egui::Shape::Noop);
-    let inner=Frame::new().inner_margin(Margin::same(pad)).show(ui,|ui|{ui.set_width(ui.available_width());add(ui)});
-    let rect=inner.response.rect;
-    ui.painter().set(slot,egui::Shape::Vec(vec![
-        egui::Shape::Rect(egui::epaint::RectShape::new(rect,CornerRadius::same(9),t.p.tint,Stroke::new(1.0,t.p.glass_line),StrokeKind::Inside)),
-        glass::rims(rect,9.0,t.p.rim,Color32::TRANSPARENT),
-    ]));
-    inner.inner
-}
+/// An inset glass card (insight and result cards): tint fill, a 1-px glass hairline and the top rim, the box shape,
+/// `pad` from the outer edge on every side.
+pub(super) fn inset_card<R>(ui:&mut Ui,t:&Theme,pad:f32,add:impl FnOnce(&mut Ui)->R)->R{widgets::inset_card(ui,t,pad,t.p.tint,t.p.glass_line,add)}
 
 /// A disclosure at the CSS measurements: `widgets::json_details`, which lays out the summary row and the JSON block
 /// exactly as this page did (12 px summary at least 32 tall, the marker at the content edge, the label 13 in).

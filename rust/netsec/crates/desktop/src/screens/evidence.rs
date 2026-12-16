@@ -2,8 +2,8 @@
 //! the `Metadata`, `Details` and `Warnings` helpers of `presentation.tsx`, drawn as the web build's glass UI draws them
 //! (`native.css`, `glass.css`). It also holds the form pieces the CSV analysis panels share with it: help text, the
 //! disclosure row and the glass select. Text rules live in `logic::analysis`.
-use crate::{glass,logic::{analysis as rules,format::number},motion,theme::{self,Theme},widgets};
-use egui::{Align,Color32,CornerRadius,FontId,Frame,Layout,Margin,Pos2,Rect,Response,RichText,Sense,Shape,Stroke,StrokeKind,Ui,UiBuilder,Vec2,
+use crate::{glass,logic::{analysis as rules,format::number},motion::{self,tokens},theme::{self,Theme,radius,space},widgets};
+use egui::{Align,Color32,FontId,Frame,Layout,Margin,Pos2,Rect,Response,RichText,Sense,Shape,Stroke,StrokeKind,Ui,UiBuilder,Vec2,
     emath::TSTransform,epaint::RectShape,text::{LayoutJob,TextWrapping}};
 use serde_json::Value;
 
@@ -81,10 +81,11 @@ fn feature_bar(ui:&mut Ui,t:&Theme,feature:&str,contribution:f64,scale:f64,input
     ui.add_space(6.0);
     let (rect,response)=ui.allocate_exact_size(Vec2::new(width,5.0),Sense::hover());
     let painter=ui.painter();
-    painter.rect_filled(rect,CornerRadius::same(3),t.p.soft);
+    let round=radius::cr(radius::pill(rect.height()));
+    painter.rect_filled(rect,round,t.p.soft);
     let share=if scale>0.0{(contribution.abs()/scale).clamp(0.0,1.0) as f32}else{0.0};
     if share>0.0{
-        painter.rect_filled(Rect::from_min_size(rect.min,Vec2::new((rect.width()*share).max(1.0),rect.height())),CornerRadius::same(3),bar_color(t,contribution<0.0));
+        painter.rect_filled(Rect::from_min_size(rect.min,Vec2::new((rect.width()*share).max(1.0),rect.height())),round,bar_color(t,contribution<0.0));
     }
     response.on_hover_text(format!("{feature}: {value} ({})",if contribution>=0.0{"positive contribution"}else{"negative contribution"}));
     ui.add_space(9.0);
@@ -112,7 +113,7 @@ fn warnings(ui:&mut Ui,t:&Theme,lines:&[String]){
 fn json_details(ui:&mut Ui,t:&Theme,id:&str,title:&str,value:&Value){
     details(ui,t,id,title,|ui|{
         let mut text=serde_json::to_string_pretty(value).unwrap_or_default();
-        Frame::new().fill(t.p.soft).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui,|ui|{
+        Frame::new().fill(t.p.soft).corner_radius(radius::cr(radius::BOX)).inner_margin(Margin::same(space::BLOCK as i8)).show(ui,|ui|{
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt((id,"scroll")).max_height(330.0).show(ui,|ui|{
                 ui.add(egui::TextEdit::multiline(&mut text).font(FontId::monospace(11.0)).desired_width(f32::INFINITY).interactive(true).frame(Frame::NONE).code_editor());
@@ -158,67 +159,64 @@ pub(super) fn details(ui:&mut Ui,t:&Theme,id:&str,title:&str,body:impl FnOnce(&m
     let mark=if open{vec![c+Vec2::new(-3.5,-2.5),c+Vec2::new(3.5,-2.5),c+Vec2::new(0.0,3.5)]}else{vec![c+Vec2::new(-2.5,-4.0),c+Vec2::new(3.5,0.0),c+Vec2::new(-2.5,4.0)]};
     painter.add(Shape::convex_polygon(mark,t.p.ink,Stroke::NONE));
     painter.galley(Pos2::new(row.left()+13.0,row.top()),galley,t.p.ink);
-    widgets::focus_ring(ui,t,&response,hit.shrink2(Vec2::new(0.0,4.0)),4.0);
+    widgets::focus_ring(ui,t,&response,hit.shrink2(Vec2::new(0.0,4.0)),radius::CONTROL);
     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){state.toggle(ui);}
     state.show_body_unindented(ui,|ui|body(ui));
 }
 
-/// The glass select (web `<select>` with `appearance: base-select`): a field at least 46 tall, radius 12, padding
-/// 10 × 14, 13 px; tint fill and the strong hairline, brightening with an iris border on hover; open or focused, the
-/// border turns accent with a 4-pt ring. The caret turns over while the frosted picker is open; the picker drops 6
-/// points below, settling from 6 points higher at .985 scale, and marks the chosen option with a fill, SemiBold and a
-/// check. Returns the field response (a combo box named by `shown`) and the option chosen this frame.
+/// The glass select: a field at the control height and radius, the text 16 in, 13 px; tint fill and the strong
+/// hairline, brightening with an iris border on hover; open or focused, the border turns accent with a 4-pt ring (at
+/// once; it fades out in 0.12 s). The caret turns over while the picker is open. The picker opens 6 points from the
+/// field: it pops in from the field's edge (scale .96 → 1 on a critically damped spring, with egui's own 0.2 s fade),
+/// and leaves in place, fading and diffusing over 0.15 s. Its options are concentric with it and their text lines up
+/// with the field's. Returns the field response (a combo box named by `shown`) and the option chosen this frame.
 pub(super) fn select<T:Clone+PartialEq>(ui:&mut Ui,t:&Theme,id:&str,enabled:bool,shown:&str,current:&T,options:&[(T,String)])->(Response,Option<T>){
     let field_id=ui.make_persistent_id(id);
     let width=ui.available_width();
-    let (rect,_)=ui.allocate_exact_size(Vec2::new(width,46.0),Sense::hover());
+    let (rect,_)=ui.allocate_exact_size(Vec2::new(width,space::CONTROL_H),Sense::hover());
     let response=ui.interact(rect,field_id,if enabled{Sense::click()}else{Sense::hover()});
     response.widget_info(||{let mut info=egui::WidgetInfo::new(egui::Role::ComboBox);info.enabled=enabled;info.current_text_value=Some(shown.to_owned());info});
     let popup_id=field_id.with("popup");
     let open=enabled&&egui::Popup::is_id_open(ui.ctx(),popup_id);
     let ctx=ui.ctx().clone();
-    let hover=motion::approach(&ctx,field_id.with("hover"),if enabled&&(response.hovered()||open){1.0}else{0.0},t.tween(0.45));
-    let ring=motion::approach(&ctx,field_id.with("ring"),if open||(enabled&&response.has_focus()){1.0}else{0.0},t.tween(0.5));
-    let turn=motion::approach(&ctx,field_id.with("turn"),if open{1.0}else{0.0},t.tween(0.45));
+    let hover=motion::approach(&ctx,field_id.with("hover"),if enabled&&(response.hovered()||open){1.0}else{0.0},t.tween(tokens::HOVER));
+    let lit=open||(enabled&&response.has_focus());
+    let ring=motion::approach(&ctx,field_id.with("ring"),if lit{1.0}else{0.0},if lit{0.0}else{t.tween(tokens::FOCUS_OUT)});
+    let turn=motion::approach(&ctx,field_id.with("turn"),if open{1.0}else{0.0},if t.moves(){t.tween(tokens::POPOVER_IN)}else{0.0});
     if ui.is_rect_visible(rect){
         let mut painter=ui.painter().clone();
-        if !enabled{painter.multiply_opacity(0.55);}
-        if ring>0.0{painter.add(RectShape::stroke(rect,CornerRadius::same(12),Stroke::new(4.0,t.p.accent.gamma_multiply(0.22*ring)),StrokeKind::Outside));}
+        if !enabled{painter.multiply_opacity(theme::DISABLED);}
+        let round=radius::cr(radius::CONTROL);
+        if ring>0.0{painter.add(RectShape::stroke(rect,round,Stroke::new(4.0,t.p.accent.gamma_multiply(0.22*ring)),StrokeKind::Outside));}
         let border=motion::mix(motion::mix(t.p.line_strong,t.p.accent.gamma_multiply(0.4),hover),t.p.accent.gamma_multiply(0.7),ring);
-        painter.add(RectShape::new(rect,CornerRadius::same(12),motion::mix(t.p.tint,t.p.tint_hover,hover),Stroke::new(1.0,border),StrokeKind::Inside));
+        painter.add(RectShape::new(rect,round,motion::mix(t.p.tint,t.p.tint_hover,hover),Stroke::new(1.0,border),StrokeKind::Inside));
         let mut job=LayoutJob::single_section(shown.to_owned(),egui::TextFormat::simple(FontId::proportional(13.0),t.p.ink));
-        job.wrap=TextWrapping::truncate_at_width((width-28.0-24.0).max(20.0));
+        job.wrap=TextWrapping::truncate_at_width((width-2.0*space::CONTROL_X-24.0).max(20.0));
         let galley=painter.layout_job(job);
         // One point above the geometric centre: egui sets Inter about a point lower in its line box than the browser.
-        painter.galley(Pos2::new(rect.left()+14.0,rect.center().y-galley.size().y*0.5-1.0),galley,t.p.ink);
+        painter.galley(Pos2::new(rect.left()+space::CONTROL_X,rect.center().y-galley.size().y*0.5-1.0),galley,t.p.ink);
         // The caret: a filled triangle 9 wide, pointing down; it turns half a revolution while the picker is open.
         let c=Pos2::new(rect.right()-19.0,rect.center().y);
-        let angle=std::f32::consts::PI*motion::ease_out(turn);
+        let angle=std::f32::consts::PI*motion::ease_ui(turn);
         let (s,k)=angle.sin_cos();
         let caret:Vec<Pos2>=[(-4.5,-3.0),(4.5,-3.0),(0.0,3.5)].iter().map(|(x,y)|c+Vec2::new(x*k-y*s,x*s+y*k)).collect();
         painter.add(Shape::convex_polygon(caret,t.p.muted,Stroke::NONE));
     }
     let mut chosen=None;
     const GAP:f32=6.0;
-    let opened_key=popup_id.with("opened");
+    let pop_key=popup_id.with("pop");let last_key=popup_id.with("last");let exit_key=popup_id.with("exit");
     let max_height=(ctx.content_rect().height()*0.6).min(420.0);
     // The frosted picker: CSS blurs what lies behind it; egui cannot, and through 92 % glass the text below showed
     // through the options. The glass is laid over the page colour instead and drawn opaque.
     let [r,g,b,a]=t.p.glass_solid.to_srgba_unmultiplied();
     let fill=t.p.bg.lerp_to_gamma(Color32::from_rgb(r,g,b),a as f32/255.0);
+    // The frame's padding with its stroke is `space::POPUP`, smaller than the box radius, so the options inside are
+    // concentric with it.
     let shown_popup=egui::Popup::menu(&response).id(popup_id).width(width).gap(GAP)
-        .frame(Frame::new().fill(fill).stroke(Stroke::new(1.0,t.p.glass_line)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(6)))
+        .frame(Frame::new().fill(fill).stroke(Stroke::new(1.0,t.p.glass_line)).corner_radius(radius::cr(radius::BOX)).inner_margin(Margin::same((space::POPUP-1.0) as i8)))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
         .show(|ui|{
-            // Settle in from 6 points higher at .985 scale (about the top centre) over .45 s.
-            let now=ui.input(|i|i.time);
-            let start=ui.data_mut(|d|*d.get_temp_mut_or_insert_with(opened_key,||now));
-            let k=if t.motion{motion::ease_out(((now-start)/0.45).clamp(0.0,1.0) as f32)}else{1.0};
-            let origin=Pos2::new(rect.center().x,rect.bottom()+GAP);
-            let scale=0.985+0.015*k;
-            ui.ctx().set_transform_layer(ui.layer_id(),if k<1.0{TSTransform::new(origin.to_vec2()*(1.0-scale)+Vec2::new(0.0,-6.0*(1.0-k)),scale)}else{TSTransform::IDENTITY});
-            if k<1.0{ui.ctx().request_repaint();}
-            ui.set_min_width(width-14.0);
+            ui.set_min_width(width-2.0*space::POPUP);
             egui::ScrollArea::vertical().max_height(max_height).show(ui,|ui|{
                 ui.spacing_mut().item_spacing.y=0.0;
                 for (value,label) in options{
@@ -226,34 +224,65 @@ pub(super) fn select<T:Clone+PartialEq>(ui:&mut Ui,t:&Theme,id:&str,enabled:bool
                 }
             });
             // The glass edge: the top rim and the soft drop shadow outside the frame.
-            let frame=ui.min_rect().expand(7.0);
-            ui.painter().extend(glass::shadow(frame,14.0,t,0.8));
-            ui.painter().add(glass::rims(frame,14.0,t.p.rim,Color32::TRANSPARENT));
+            let frame=ui.min_rect().expand(space::POPUP);
+            ui.painter().extend(glass::shadow(frame,radius::BOX,t,0.8));
+            ui.painter().add(glass::rims(frame,radius::BOX,t.p.rim,Color32::TRANSPARENT));
         });
-    if shown_popup.is_some(){
+    let exit_layer=egui::LayerId::new(egui::Order::Foreground,exit_key);
+    if let Some(inner)=&shown_popup{
         ctx.accesskit_node_builder(popup_id,|node|node.set_role(egui::accesskit::Role::ListBox));
+        ctx.data_mut(|d|d.remove::<(f64,Vec<egui::epaint::ClippedShape>)>(exit_key));
+        let layer=inner.response.layer_id;
+        // This frame as drawn, before the pop-in scale: if the picker closes, it leaves from here.
+        let shapes=motion::snapshot(&ctx,layer);
+        ctx.data_mut(|d|d.insert_temp(last_key,shapes));
+        // Pop in from the field's edge (the picker may open above the field when there is no room below).
+        let x=motion::spring_to(&ctx,pop_key,0.0,1.0,tokens::POPOVER_IN,!t.moves());
+        if x<1.0{
+            let pr=inner.response.rect;
+            let origin=if pr.center().y>=rect.center().y{Pos2::new(rect.center().x,pr.top())}else{Pos2::new(rect.center().x,pr.bottom())};
+            let scale=tokens::POP_FROM+(1.0-tokens::POP_FROM)*x;
+            ctx.transform_layer_shapes_after_rounding(layer,TSTransform::new(origin.to_vec2()*(1.0-scale),scale));
+        }
     }else{
-        ctx.data_mut(|d|d.remove::<f64>(opened_key));
+        ctx.data_mut(|d|d.remove::<motion::Spring>(pop_key));
+        // Closed this frame: leave in place, fading (and diffusing unless motion is reduced).
+        let now=ctx.input(|i|i.time);
+        if let Some(last)=ctx.data_mut(|d|d.remove_temp::<Vec<egui::epaint::ClippedShape>>(last_key)){
+            ctx.data_mut(|d|d.insert_temp(exit_key,(now,last)));
+        }
+        if let Some((start,last))=ctx.data(|d|d.get_temp::<(f64,Vec<egui::epaint::ClippedShape>)>(exit_key)){
+            let seconds=if t.motion{tokens::POPOVER_OUT}else{tokens::FOCUS_OUT};
+            let p=((now-start)/f64::from(seconds)).clamp(0.0,1.0) as f32;
+            if p>=1.0{ctx.data_mut(|d|d.remove::<(f64,Vec<egui::epaint::ClippedShape>)>(exit_key));}
+            else{
+                let e=motion::ease_ui(p);
+                motion::replay(&ctx,exit_layer,&last,if t.motion{tokens::POPOVER_DIFFUSE*e}else{0.0},1.0-e);
+                ctx.request_repaint();
+            }
+        }
     }
     (response,chosen)
 }
 
-/// One option in the picker: padding 8 × 12, radius 9, 13 px ink; hover tint; the chosen one with an accent wash,
-/// SemiBold and an accent check on the right.
+/// One option in the picker: padding 8 × 12, concentric with the picker (its radius less the picker's padding), 13 px
+/// ink, the text 16 from the picker's edge as in the field; hover tint; the chosen one with an accent wash, SemiBold and
+/// an accent check on the right.
 fn option(ui:&mut Ui,t:&Theme,label:&str,selected:bool)->Response{
     let width=ui.available_width();
     let family=if selected{theme::semibold()}else{egui::FontFamily::Proportional};
     let mut job=LayoutJob::single_section(label.to_owned(),egui::TextFormat::simple(FontId::new(13.0,family),t.p.ink));
-    job.wrap=TextWrapping{max_width:(width-24.0-22.0).max(40.0),..Default::default()};
+    job.wrap=TextWrapping{max_width:(width-2.0*(space::CONTROL_X-space::POPUP)-22.0).max(40.0),..Default::default()};
     let galley=ui.painter().layout_job(job);
     let (rect,response)=ui.allocate_exact_size(Vec2::new(width,(galley.size().y+16.0).max(35.5)),Sense::click());
     response.widget_info(||egui::WidgetInfo::selected(egui::Role::Button,true,selected,label));
     if ui.is_rect_visible(rect){
         let hot=response.hovered()||response.has_focus();
         let painter=ui.painter();
-        if selected{painter.rect_filled(rect,CornerRadius::same(9),t.p.accent.gamma_multiply(0.14));}
-        if hot{painter.rect_filled(rect,CornerRadius::same(9),t.p.hover_tint);}
-        painter.galley(Pos2::new(rect.left()+12.0,rect.center().y-galley.size().y*0.5),galley,t.p.ink);
+        let round=radius::cr(radius::nested(radius::BOX,space::POPUP));
+        if selected{painter.rect_filled(rect,round,t.p.accent.gamma_multiply(0.14));}
+        if hot{painter.rect_filled(rect,round,t.p.hover_tint);}
+        painter.galley(Pos2::new(rect.left()+space::CONTROL_X-space::POPUP,rect.center().y-galley.size().y*0.5),galley,t.p.ink);
         if selected{
             widgets::paint_icon(painter,Rect::from_center_size(Pos2::new(rect.right()-20.0,rect.center().y),Vec2::splat(14.0)),widgets::Icon::Check,t.p.accent,Color32::TRANSPARENT);
         }

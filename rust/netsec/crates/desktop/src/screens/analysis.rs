@@ -3,7 +3,7 @@
 //! rules and the text they derive live in `logic::analysis` with their tests; this file holds the state machine
 //! (jobs, polling, cancellation, generation tickets) and the drawing.
 use super::{Cx,InputKind,chat::ChatPanel,evidence,home};
-use crate::{bridge::Task,glass,logic::analysis::{self as rules,Binding,Generation,Mode},motion,theme::{self,Theme},widgets::{self,Tone}};
+use crate::{bridge::Task,logic::analysis::{self as rules,Binding,Generation,Mode},motion,theme::{self,radius,space,Theme},widgets::{self,Look,Tone}};
 use egui::{Align,Color32,CornerRadius,FontId,Frame,Layout,Margin,Pos2,Rect,Response,RichText,Sense,Shape,Stroke,Ui,UiBuilder,Vec2,emath::TSTransform,text::LayoutJob};
 use netsec_runtime::{application::Application,service::{self,EvidenceRequest,Failure}};
 use serde_json::Value;
@@ -25,6 +25,10 @@ const XAI_DONE:&str="Explanation complete for this model, input and row.";
 const XAI_FAILED:&str="This explanation failed. Model predictions remain available.";
 /// Below this width the two-column grids stack, as React's grid does under 900 px.
 const TWO_COLUMNS:f32=900.0;
+/// The model chips' entrance: each fades and rises in over 0.30 s, 30 ms after the one before.
+const CHIP_IN:f64=0.30;const CHIP_STAGGER:f64=0.03;
+/// A result card's focus-in.
+const RESULT_IN:f64=0.35;
 
 /// The XAI half of `useEvidence`: one explanation for the current binding and method.
 #[derive(Default)]
@@ -132,13 +136,13 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
             "Choose models, then supply a CSV, an included sample or feature rows. Extensive mode runs every available model compatible with this schema.");
         let top=ui.cursor().top();
         perspective(ui,&t,state,cx,entered,&mut actions);
-        ui.add_space(28.0);
+        ui.add_space(space::GUTTER);
         let results_top=ui.cursor().top();
-        // The input and results panels share a row (.85fr | 1.15fr, gap 22) and end on one line.
-        home::columns_gap(ui,"analysis-grid",&[0.85,1.15],TWO_COLUMNS,true,22.0,|i,ui,fill|{
+        // The input and results panels share a row (.85fr | 1.15fr, one gutter apart) and end on one line.
+        home::columns_gap(ui,"analysis-grid",&[0.85,1.15],TWO_COLUMNS,true,space::GUTTER,|i,ui,fill|{
             grid_panel(ui,&t,fill,|ui|if i==0{observation(ui,&t,state,cx,&mut actions)}else{results(ui,&t,state,&mut actions)})
         });
-        ui.add_space(22.0);
+        ui.add_space(space::GUTTER);
         let evidence_top=ui.cursor().top();
         why(ui,&t,state,cx,&mut actions);
         (top,results_top,evidence_top)
@@ -490,21 +494,9 @@ fn grid_panel(ui:&mut Ui,t:&Theme,fill:f32,add:impl FnOnce(&mut Ui))->f32{
     widgets::card(ui,t,|ui|{add(ui);home::fill_to(ui,(fill-PAD).max(0.0))+PAD})
 }
 
-/// Inset glass with its own edge colours (result and insight cards): `fill`, a 1-px `border` and the top rim, radius 9.
-/// The padding includes the 1-px border, as CSS adds it outside the padding.
-fn glass_inset<R>(ui:&mut Ui,t:&Theme,pad:i8,fill:Color32,border:Color32,add:impl FnOnce(&mut Ui)->R)->R{
-    let slot=ui.painter().add(Shape::Noop);
-    let inner=Frame::new().inner_margin(Margin::same(pad)).show(ui,|ui|{ui.set_width(ui.available_width());add(ui)});
-    let rect=inner.response.rect;
-    ui.painter().set(slot,Shape::Vec(vec![
-        Shape::Rect(egui::epaint::RectShape::new(rect,CornerRadius::same(9),fill,Stroke::new(1.0,border),egui::StrokeKind::Inside)),
-        glass::rims(rect,9.0,t.p.rim,Color32::TRANSPARENT),
-    ]));
-    inner.inner
-}
-
 /// Draws `add` rising into place: opacity `k`, `rise` points lower and `shrink` smaller at k = 0, settled at 1. Unlike
-/// `motion::shifted_scaled` it adds no child scope, so a wrapping row still wraps its items.
+/// `motion::shifted_scaled` it adds no child scope, so a wrapping row still wraps its items. The move is applied after
+/// tessellation, so the glass rims stay on the pixel grid with the text and nothing jumps when it settles.
 fn rising(ui:&mut Ui,k:f32,rise:f32,shrink:f32,add:impl FnOnce(&mut Ui)->Response)->Response{
     if k>=1.0{return add(ui);}
     let layer=ui.layer_id();
@@ -515,84 +507,9 @@ fn rising(ui:&mut Ui,k:f32,rise:f32,shrink:f32,add:impl FnOnce(&mut Ui)->Respons
     ui.set_opacity(opacity);
     let c=response.rect.center().to_vec2();
     let transform=TSTransform::from_translation(c+Vec2::new(0.0,rise*(1.0-k)))*TSTransform::from_scaling(1.0-shrink*(1.0-k))*TSTransform::from_translation(-c);
-    ui.ctx().graphics_mut(|g|{let list=g.entry(layer);let end=list.next_idx();list.transform_range(egui::layers::ShapeIdx(start),end,transform);});
+    ui.ctx().graphics_mut(|g|{let list=g.entry(layer);let end=list.next_idx();list.transform_after_rounding_range(egui::layers::ShapeIdx(start),end,transform);});
     ui.ctx().request_repaint();
     response
-}
-
-#[derive(Clone,Copy,PartialEq,Eq)]
-enum Look{Primary,Secondary}
-
-/// A web `.primary-button` / `.secondary-button` at a chosen size: `width` None fits the label (padding 15 / 17),
-/// `Some` stretches it, as inside the input and insight cards. The primary label is left-aligned, the secondary
-/// centred. `arrow` adds the web label's trailing "↗" to the drawing only: the accessible name stays `text`. Hover
-/// brightens and lifts 1 point; press scales to .975; disabled is drawn at .48 opacity.
-#[allow(clippy::too_many_arguments)]
-fn button(ui:&mut Ui,t:&Theme,look:Look,text:&str,arrow:bool,enabled:bool,width:Option<f32>,height:f32)->Response{
-    let label=if arrow{format!("{text} \u{2197}")}else{text.to_owned()};
-    let family=if look==Look::Primary{theme::semibold()}else{egui::FontFamily::Proportional};
-    let galley=ui.painter().layout_no_wrap(label,FontId::new(13.0,family),if look==Look::Primary{Color32::WHITE}else{t.p.ink});
-    let pad=if look==Look::Primary{15.0}else{17.0};
-    let size=Vec2::new(width.unwrap_or(galley.size().x+2.0*pad),height);
-    let (rect,response)=ui.allocate_exact_size(size,if enabled{Sense::click()}else{Sense::hover()});
-    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,enabled,text));
-    if !ui.is_rect_visible(rect){return response;}
-    let ctx=ui.ctx().clone();
-    let down=response.is_pointer_button_down_on();
-    let hover=motion::approach(&ctx,response.id.with("hover"),if enabled&&(response.hovered()||response.has_focus()){1.0}else{0.0},t.tween(0.45));
-    let press=motion::approach(&ctx,response.id.with("press"),if enabled&&down{1.0}else{0.0},t.tween(if down{0.12}else{0.45}));
-    let r=Rect::from_center_size(rect.center()-Vec2::new(0.0,hover),rect.size()*(1.0-0.025*press));
-    let mut painter=ui.painter().clone();
-    if !enabled{painter.multiply_opacity(0.48);}
-    match look{
-        Look::Primary=>{
-            // The coloured glow `0 12 26 -14 #4c54d4@.8` (hover `0 16 32 -14 @.9`).
-            painter.add(css_shadow(r,Vec2::new(0.0,12.0+4.0*hover),26.0+6.0*hover,-14.0,t.p.accent_strong.gamma_multiply(0.8+0.1*hover)));
-            let stops:Vec<(f32,Color32)>=theme::PRIMARY.iter().zip(theme::PRIMARY_HOVER.iter()).map(|((a,ca),(b,cb))|(a+(b-a)*hover,motion::mix(*ca,*cb,hover))).collect();
-            painter.add(motion::gradient_rect(r,6.0,135.0,&stops));
-            painter.add(glass::rims(r,6.0,Color32::from_white_alpha((76.0+13.0*hover) as u8),Color32::from_black_alpha(38)));
-            painter.galley(Pos2::new(r.left()+pad,r.center().y-galley.size().y*0.5-1.0),galley,Color32::WHITE);
-        }
-        Look::Secondary=>{
-            painter.rect(r,CornerRadius::same(6),motion::mix(t.p.tint,t.p.tint_hover,hover),Stroke::new(1.0,motion::mix(t.p.line_strong,t.p.accent.gamma_multiply(0.4),hover)),egui::StrokeKind::Inside);
-            painter.add(glass::rims(r,6.0,t.p.rim.gamma_multiply(1.0-hover),Color32::TRANSPARENT));
-            painter.galley(r.center()-galley.size()*0.5-Vec2::new(0.0,1.0),galley,t.p.ink);
-            glass::register(&ctx,r,false);
-        }
-    }
-    widgets::focus_ring(ui,t,&response,r,6.0);
-    response
-}
-
-/// A CSS `box-shadow` (offset, blur, spread) as a mesh sampled densely across its soft edges, so a wide, flat
-/// glow keeps the browser's Gaussian fall-off along its whole length. Drawn under the element that casts it.
-fn css_shadow(rect:Rect,offset:Vec2,blur:f32,spread:f32,color:Color32)->Shape{
-    let core=rect.translate(offset).expand(spread);
-    if core.width()<=0.0||core.height()<=0.0||color.a()==0{return Shape::Noop;}
-    // Abramowitz and Stegun 7.1.26.
-    fn erf(x:f32)->f32{
-        let t=1.0/(1.0+0.327_591_1*x.abs());
-        let y=1.0-(((((1.061_405_4*t-1.453_152)*t)+1.421_413_7)*t-0.284_496_74)*t+0.254_829_6)*t*(-x*x).exp();
-        y.copysign(x)
-    }
-    let k=1.0/((blur/2.0).max(0.01)*std::f32::consts::SQRT_2);
-    let reach=1.5*blur;
-    let axis=|v:f32,a:f32,b:f32|0.5*(erf((v-a)*k)-erf((v-b)*k));
-    let samples=|a:f32,b:f32|{
-        let mut v:Vec<f32>=(0..=12).flat_map(|i|{let f=i as f32/12.0;[a-reach+2.0*reach*f,b-reach+2.0*reach*f]}).collect();
-        v.sort_by(f32::total_cmp);v.dedup_by(|x,y|(*x-*y).abs()<0.5);v
-    };
-    let (xs,ys)=(samples(core.left(),core.right()),samples(core.top(),core.bottom()));
-    let mut mesh=egui::Mesh::default();
-    for y in &ys{for x in &xs{
-        mesh.colored_vertex(Pos2::new(*x,*y),color.gamma_multiply(axis(*x,core.left(),core.right())*axis(*y,core.top(),core.bottom())));
-    }}
-    let w=xs.len() as u32;
-    for j in 0..ys.len() as u32-1{for i in 0..w-1{
-        let a=j*w+i;
-        mesh.add_triangle(a,a+1,a+w+1);mesh.add_triangle(a,a+w+1,a+w);
-    }}
-    Shape::mesh(mesh)
 }
 
 /// The trailing glyph of a text button.
@@ -605,20 +522,9 @@ fn text_button(ui:&mut Ui,t:&Theme,text:&str,glyph:Glyph,enabled:bool,info:egui:
     widgets::text_link(ui,t,text,match glyph{Glyph::UpRight=>'\u{2197}',Glyph::Down=>'\u{2193}'},40.0,enabled,info)
 }
 
-/// The file picker (web `input[type=file]`): a pill button, padding 8 × 18, SemiBold, inset glass.
+/// The file picker (web `input[type=file]`): a compact secondary button.
 fn file_button(ui:&mut Ui,t:&Theme,text:&str,enabled:bool)->Response{
-    let galley=ui.painter().layout_no_wrap(text.to_owned(),FontId::new(13.0,theme::semibold()),t.p.ink);
-    let (rect,response)=ui.allocate_exact_size(Vec2::new(galley.size().x+38.0,38.0),if enabled{Sense::click()}else{Sense::hover()});
-    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,enabled,text));
-    if ui.is_rect_visible(rect){
-        let hover=motion::approach(ui.ctx(),response.id.with("hover"),if enabled&&(response.hovered()||response.has_focus()){1.0}else{0.0},t.tween(0.45));
-        let mut painter=ui.painter().clone();
-        if !enabled{painter.multiply_opacity(0.48);}
-        painter.add(glass::pill(rect,motion::mix(t.p.tint,t.p.tint_hover,hover),Stroke::new(1.0,motion::mix(t.p.line_strong,t.p.accent.gamma_multiply(0.4),hover))));
-        painter.add(glass::rims(rect,19.0,t.p.rim,Color32::TRANSPARENT));
-        painter.galley(rect.center()-galley.size()*0.5-Vec2::new(0.0,1.0),galley,t.p.ink);
-        widgets::focus_ring(ui,t,&response,rect,19.0);
-    }
+    let response=widgets::button(ui,t,text,enabled,Look::SECONDARY.tall(space::CONTROL_H_COMPACT));
     if enabled{response.on_hover_cursor(egui::CursorIcon::PointingHand)}else{response}
 }
 
@@ -639,7 +545,8 @@ fn perspective(ui:&mut Ui,t:&Theme,s:&State,cx:&Cx,entered:f64,actions:&mut Vec<
         ui.add_space(12.0);
         help(ui,t,&rules::selection_note(ids.len()));
         ui.add_space(16.0);
-        // The saved models as chips in a wrapping row (gap 10). Each rises in as the page opens, 60 ms after the last.
+        // The saved models as chips in a wrapping row (gap 10). Each rises in as the page opens, 30 ms after the last
+        // (the first six; the rest with the sixth), and only fades in when motion is reduced.
         let now=ui.input(|i|i.time);
         ui.horizontal_wrapped(|ui|{
             ui.spacing_mut().item_spacing=Vec2::splat(10.0);
@@ -649,14 +556,14 @@ fn perspective(ui:&mut Ui,t:&Theme,s:&State,cx:&Cx,entered:f64,actions:&mut Vec<
                 let enabled=!extensive&&ok;
                 let checked=if extensive{ok}else{s.selected.contains(id)};
                 let label=model["label"].as_str().unwrap_or(id);
-                let k=if t.motion{motion::ease_soft(((now-entered-0.06*i.min(9) as f64)/0.9).clamp(0.0,1.0) as f32)}else{1.0};
-                let mut response=rising(ui,k,14.0,0.02,|ui|widgets::chip(ui,t,label,checked,enabled));
+                let k=if t.motion{motion::ease_ui(((now-entered-CHIP_STAGGER*i.min(6) as f64)/CHIP_IN).clamp(0.0,1.0) as f32)}else{1.0};
+                let (rise,shrink)=if t.moves(){(8.0,0.02)}else{(0.0,0.0)};
+                let mut response=rising(ui,k,rise,shrink,|ui|widgets::chip(ui,t,label,checked,enabled));
                 let tip=model["reason"].as_str().filter(|r|!r.is_empty()).or(extensive.then_some("Extensive mode runs every available compatible model."));
                 if let Some(tip)=tip{response=response.on_hover_text(tip);}
                 if enabled&&response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){actions.push(Action::Toggle(id.to_owned(),!checked));}
             }
         });
-        ui.add_space(4.0);
     });
 }
 
@@ -712,7 +619,7 @@ fn observation(ui:&mut Ui,t:&Theme,s:&State,cx:&Cx,actions:&mut Vec<Action>){
         ui.add_space(4.0);
         help(ui,t,&dots(&rules::schema_summary(names.len()),1));
         ui.add_space(12.0);
-        Frame::new().fill(t.p.soft).corner_radius(CornerRadius::same(8)).inner_margin(Margin{left:16,right:12,top:12,bottom:12}).show(ui,|ui|{
+        Frame::new().fill(t.p.soft).corner_radius(radius::cr(radius::BOX)).inner_margin(Margin::same(space::BLOCK as i8)).show(ui,|ui|{
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt("analysis-schema-names").max_height(196.0).auto_shrink([false,true]).show(ui,|ui|{
                 ui.spacing_mut().item_spacing.y=0.0;
@@ -734,14 +641,16 @@ fn observation(ui:&mut Ui,t:&Theme,s:&State,cx:&Cx,actions:&mut Vec<Action>){
     let enabled=!s.ids(cx).is_empty()&&!s.starting&&!running&&!s.csv_loading;
     let width=ui.available_width();
     let label=rules::run_label(s.starting,s.mode);
-    let run=button(ui,t,Look::Primary,label,!s.starting,enabled,Some(width),48.0);
+    let look=Look::PRIMARY.wide(width);
+    let run=widgets::button(ui,t,label,enabled,if s.starting{look}else{look.arrow()});
     if run.on_disabled_hover_text(if running{"An analysis is running. Cancel it or wait for it to finish."}else{"Choose at least one available compatible model and an input."}).clicked(){actions.push(Action::Run);}
     ui.add_space(12.0);
     help(ui,t,"Predictions are hypotheses. Agreement does not establish ground truth.");
 }
 
-/// The feature-rows field (web `textarea`): radius 8, padding 14, seven 12-px mono lines (line height 1.7), inset
-/// glass with the strong hairline; focus turns the border accent with a 4-pt ring.
+/// The feature-rows field (web `textarea`): the control radius, the control's text inset (16 across, 12 down, border
+/// included), seven 12-px mono lines (line height 1.7), inset glass with the strong hairline; focus turns the border
+/// accent with a 4-pt ring, at once (it fades out in 0.12 s).
 fn rows_editor(ui:&mut Ui,t:&Theme,rows_text:&str,label:egui::Id,actions:&mut Vec<Action>){
     let mut text=rows_text.to_owned();
     let slot=ui.painter().add(Shape::Noop);
@@ -750,19 +659,21 @@ fn rows_editor(ui:&mut Ui,t:&Theme,rows_text:&str,label:egui::Id,actions:&mut Ve
         let mut job=LayoutJob::single_section(buffer.as_str().to_owned(),format);job.wrap.max_width=wrap;
         ui.painter().layout_job(job)
     };
-    let inner=Frame::new().inner_margin(Margin::same(15)).show(ui,|ui|{
+    let inner=Frame::new().inner_margin(Margin::symmetric(space::CONTROL_X as i8,space::M as i8)).show(ui,|ui|{
+        // egui 0.38 paints hints in the style's `weak_text_color` (the palette's placeholder).
         let edit=egui::TextEdit::multiline(&mut text).frame(Frame::NONE).margin(Margin::ZERO).desired_rows(7).desired_width(f32::INFINITY)
-            .layouter(&mut layouter).hint_text(RichText::new("[12, 0, null, \u{2026}]").monospace().size(12.0).color(t.p.quiet));
+            .layouter(&mut layouter).hint_text(RichText::new("[12, 0, null, \u{2026}]").monospace().size(12.0));
         ui.add(edit)
     });
     let edit=inner.inner;
     let rect=inner.response.rect;
-    let focus=motion::approach(ui.ctx(),edit.id.with("ring"),if edit.has_focus(){1.0}else{0.0},t.tween(0.5));
-    let hover=motion::approach(ui.ctx(),edit.id.with("hover"),if edit.hovered(){1.0}else{0.0},t.tween(0.45));
+    let focus=motion::approach(ui.ctx(),edit.id.with("ring"),if edit.has_focus(){1.0}else{0.0},if edit.has_focus(){0.0}else{t.tween(motion::tokens::FOCUS_OUT)});
+    let hover=motion::approach(ui.ctx(),edit.id.with("hover"),if edit.hovered(){1.0}else{0.0},t.tween(motion::tokens::HOVER));
     let border=motion::mix(motion::mix(t.p.line_strong,t.p.accent.gamma_multiply(0.4),hover),t.p.accent.gamma_multiply(0.7),focus);
     let mut shapes=Vec::new();
-    if focus>0.0{shapes.push(Shape::Rect(egui::epaint::RectShape::stroke(rect,CornerRadius::same(8),Stroke::new(4.0,t.p.accent.gamma_multiply(0.22*focus)),egui::StrokeKind::Outside)));}
-    shapes.push(Shape::Rect(egui::epaint::RectShape::new(rect,CornerRadius::same(8),motion::mix(t.p.tint,t.p.tint_hover,hover),Stroke::new(1.0,border),egui::StrokeKind::Inside)));
+    let round=radius::cr(radius::CONTROL);
+    if focus>0.0{shapes.push(Shape::Rect(egui::epaint::RectShape::stroke(rect,round,Stroke::new(4.0,t.p.accent.gamma_multiply(0.22*focus)),egui::StrokeKind::Outside)));}
+    shapes.push(Shape::Rect(egui::epaint::RectShape::new(rect,round,motion::mix(t.p.tint,t.p.tint_hover,hover),Stroke::new(1.0,border),egui::StrokeKind::Inside)));
     ui.painter().set(slot,Shape::Vec(shapes));
     if edit.labelled_by(label).on_hover_text("Ordered feature values as JSON").changed(){actions.push(Action::Rows(text));}
 }
@@ -770,7 +681,7 @@ fn rows_editor(ui:&mut Ui,t:&Theme,rows_text:&str,label:egui::Id,actions:&mut Ve
 /// 03: the job, its progress, the agreement note and every model's own result.
 fn results(ui:&mut Ui,t:&Theme,s:&State,actions:&mut Vec<Action>){
     heading_row(ui,t,"03","Follow the evidence",48.0,|ui|{
-        if button(ui,t,Look::Secondary,"Export JSON",true,s.job.is_some(),None,48.0).on_hover_text("Save the job, its input and the explanations as JSON").clicked(){actions.push(Action::Export);}
+        if widgets::button(ui,t,"Export JSON",s.job.is_some(),Look::SECONDARY.arrow()).on_hover_text("Save the job, its input and the explanations as JSON").clicked(){actions.push(Action::Export);}
     });
     file_note(ui,t,&s.export_note);
     let Some(job)=&s.job else{
@@ -805,14 +716,14 @@ fn results(ui:&mut Ui,t:&Theme,s:&State,actions:&mut Vec<Action>){
     if let Some(row)=chosen.filter(|row|*row!=s.row_index){actions.push(Action::FocusRow(row));}
     ui.add_space(12.0);
     let models=job["models"].as_array().map_or(&[][..],Vec::as_slice);
-    // The agreement note (web `.agreement-note`): a soft block, padding 12 × 14, 12 px, line height 1.65.
-    Frame::new().fill(t.p.soft).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(14,12)).show(ui,|ui|{
+    // The agreement note: a soft block (the box shape, `space::BLOCK` on every side), 12 px, line height 1.65.
+    Frame::new().fill(t.p.soft).corner_radius(radius::cr(radius::BOX)).inner_margin(Margin::same(space::BLOCK as i8)).show(ui,|ui|{
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(RichText::new(rules::agreement_note(&rules::agreement(models,s.row_index))).size(12.0).line_height(Some(19.8)).color(t.p.ink)).wrap());
     });
     let job_id=job["id"].as_str().unwrap_or("");
-    for (i,model) in models.iter().enumerate(){
-        ui.add_space(if i==0{12.0}else{10.0});
+    for model in models{
+        ui.add_space(space::M);
         result_item(ui,t,job_id,model,s.row_index,s.evidence_model==model["model_id"].as_str().unwrap_or("\u{0}"),actions);
     }
     error_notice(ui,t,&s.job_error,12.0);
@@ -865,13 +776,14 @@ fn progress_bar(ui:&mut Ui,t:&Theme,label:&str,fraction:f32){
 fn probability(ui:&mut Ui,t:&Theme,text:&str){
     let galley=ui.painter().layout_no_wrap(text.to_owned(),FontId::proportional(11.0),t.p.ink);
     let (rect,response)=ui.allocate_exact_size(Vec2::new(galley.size().x+20.0,26.5),Sense::hover());
-    ui.painter().rect_filled(rect,CornerRadius::same(20),t.p.soft);
+    ui.painter().rect_filled(rect,radius::cr(radius::pill(rect.height())),t.p.soft);
     ui.painter().galley(rect.center()-galley.size()/2.0,galley,t.p.ink);
     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Label,true,text));
 }
 
-/// One model's own result for the inspected observation (never a substitute when it has none): inset glass, radius
-/// 9, padding 16; the focused model's border turns iris, a failed one is tinted. It focuses in as it first appears.
+/// One model's own result for the inspected observation (never a substitute when it has none): an inset card (the box
+/// shape, `space::INSET_S`); the focused model's border turns iris, a failed one is tinted. It focuses in as it first
+/// appears (0.35 s; a fade only when motion is reduced).
 fn result_item(ui:&mut Ui,t:&Theme,job_id:&str,model:&Value,row:usize,focused:bool,actions:&mut Vec<Action>){
     let status=model["status"].as_str().unwrap_or("");
     let failed=matches!(status,"failed"|"incompatible");
@@ -882,15 +794,16 @@ fn result_item(ui:&mut Ui,t:&Theme,job_id:&str,model:&Value,row:usize,focused:bo
     };
     let line=if focused{if t.dark{Color32::from_rgb(0x8a,0x95,0xff)}else{Color32::from_rgb(0x5e,0x64,0xd7)}}else{line};
     let id=model["model_id"].as_str().unwrap_or("").to_owned();
-    // Focus-in (850 ms): from transparent, 8 points lower and .985 scale.
+    // Focus-in: from transparent, 6 points lower and .985 scale.
     let key=egui::Id::unique(("netsec-result-in",job_id,id.as_str()));
     let now=ui.input(|i|i.time);
     let since=now-ui.data_mut(|d|*d.get_temp_mut_or_insert_with(key,||now));
-    let k=if t.motion{motion::ease_soft((since/0.85).clamp(0.0,1.0) as f32)}else{1.0};
+    let k=if t.motion{motion::ease_ui((since/RESULT_IN).clamp(0.0,1.0) as f32)}else{1.0};
+    let (rise,shrink)=if t.moves(){(6.0,0.015)}else{(0.0,0.0)};
     let width=ui.available_width();
-    rising(ui,k,8.0,0.015,|ui|{
+    rising(ui,k,rise,shrink,|ui|{
         ui.allocate_ui_with_layout(Vec2::new(width,0.0),Layout::top_down(Align::Min),|ui|{
-            glass_inset(ui,t,17,fill,line,|ui|result_body(ui,t,model,row,status,focused,&id,actions));
+            widgets::inset_card(ui,t,space::INSET_S,fill,line,|ui|result_body(ui,t,model,row,status,focused,&id,actions));
         }).response
     });
 }
@@ -935,7 +848,6 @@ fn result_body(ui:&mut Ui,t:&Theme,model:&Value,row:usize,status:&str,focused:bo
     let mut job=LayoutJob::single_section(format!("Artifact {}",model["artifact_sha256"].as_str().unwrap_or("")),format);
     job.wrap=egui::text::TextWrapping{max_width:width,break_anywhere:true,..Default::default()};
     ui.add(egui::Label::new(job));
-    ui.add_space(10.0);
 }
 
 /// 04: the XAI explanation of the inspected prediction and the plain-English chat about it.
@@ -945,10 +857,10 @@ fn why(ui:&mut Ui,t:&Theme,s:&mut State,cx:&mut Cx,actions:&mut Vec<Action>){
         heading_row(ui,t,"04","Why this result?",27.0,|ui|{widgets::tag(ui,t,"On request",Tone::Neutral);});
         ui.add_space(15.0);
         ui.add(egui::Label::new(RichText::new(dots(&rules::evidence_source(s.job.as_ref(),binding.as_ref()),2)).size(13.0).line_height(Some(22.1)).color(t.p.muted)).wrap());
-        ui.add_space(22.0);
-        // Two insight cards (1fr | 1fr, gap 24) that end on one line.
-        home::columns_gap(ui,"analysis-insight",&[1.0,1.0],TWO_COLUMNS,true,24.0,|i,ui,fill|{
-            motion::reveal(ui,t.motion,|ui|{
+        ui.add_space(space::GUTTER);
+        // Two insight cards (1fr | 1fr, one gutter apart) that end on one line.
+        home::columns_gap(ui,"analysis-insight",&[1.0,1.0],TWO_COLUMNS,true,space::GUTTER,|i,ui,fill|{
+            motion::reveal(ui,t.motion,t.moves(),|ui|{
                 if i==0{insight_card(ui,t,fill,"Explainable AI",'\u{2197}',|ui|xai_card(ui,t,s,binding.as_ref(),actions))}
                 else{insight_card(ui,t,fill,"Plain English",'\u{2727}',|ui|english_card(ui,t,s,cx,binding.is_some()))}
             })
@@ -956,11 +868,11 @@ fn why(ui:&mut Ui,t:&Theme,s:&mut State,cx:&mut Cx,actions:&mut Vec<Action>){
     });
 }
 
-/// An insight card (web `.insight-card`): inset glass, radius 9, padding 24; the 22-px title with its glyph on the
+/// An insight card: an inset card (the box shape, `space::INSET` on every side); the 22-px title with its glyph on the
 /// right, 15 points above the content. Stretched to `fill`; returns its natural height.
 fn insight_card(ui:&mut Ui,t:&Theme,fill:f32,title:&str,glyph:char,add:impl FnOnce(&mut Ui))->f32{
-    const PAD:f32=50.0;
-    glass_inset(ui,t,25,t.p.tint,t.p.glass_line,|ui|{
+    const PAD:f32=2.0*space::INSET;
+    widgets::inset_card(ui,t,space::INSET,t.p.tint,t.p.glass_line,|ui|{
         home::split_row(ui,28.6,|ui|{
             ui.label(RichText::new(title).family(theme::medium()).size(22.0).extra_letter_spacing(-1.0).line_height(Some(28.6)).color(t.p.ink));
         },|ui|{
@@ -993,15 +905,16 @@ fn xai_card(ui:&mut Ui,t:&Theme,s:&State,binding:Option<&Binding>,actions:&mut V
     if let Some(method)=chosen.filter(|m|*m!=s.method){actions.push(Action::Method(method));}
     ui.add_space(9.0);
     help(ui,t,rules::method_note(s.method));
-    ui.add_space(15.0);
+    ui.add_space(space::L);
     let width=ui.available_width();
-    let explain=button(ui,t,Look::Secondary,"Explain this prediction",false,binding.is_some()&&!s.evidence.busy,Some(width),45.0)
+    let explain=widgets::button(ui,t,"Explain this prediction",binding.is_some()&&!s.evidence.busy,Look::SECONDARY.wide(width))
         .on_disabled_hover_text(if s.evidence.busy{"An explanation is running."}else{"Complete a model prediction to inspect its evidence."});
     if explain.clicked(){actions.push(Action::Explain);}
-    ui.add_space(9.0);
+    // Status lines only take space when they show (a card ends its own padding below its last control).
     if s.evidence.busy{
+        ui.add_space(9.0);
         row(ui,21.0,|ui|{ui.spacing_mut().item_spacing.x=8.0;ui.add(egui::Spinner::new().size(14.0).color(t.p.accent));help(ui,t,&s.evidence.status);});
-    }else if !s.evidence.status.is_empty(){help(ui,t,&s.evidence.status);}
+    }else if !s.evidence.status.is_empty(){ui.add_space(9.0);help(ui,t,&s.evidence.status);}
     error_notice(ui,t,&s.evidence.error,9.0);
     if let Some(explanation)=&s.evidence.explanation{
         ui.add_space(21.0);
@@ -1021,9 +934,9 @@ fn english_card(ui:&mut Ui,t:&Theme,s:&mut State,cx:&mut Cx,bound:bool){
     let width=ui.available_width();
     let mut open=None;
     ui.add_space(16.0);
-    if button(ui,t,Look::Primary,"Explain in plain English",true,enabled,Some(width),45.0).on_disabled_hover_text(why_disabled).clicked(){open=Some(true);}
-    ui.add_space(15.0);
-    if button(ui,t,Look::Secondary,rules::chat_button_label(s.chat.opening(),s.chat.is_open()),false,enabled,Some(width),45.0).on_disabled_hover_text(why_disabled).clicked(){open=Some(false);}
+    if widgets::button(ui,t,"Explain in plain English",enabled,Look::PRIMARY.wide(width).arrow().on_inset()).on_disabled_hover_text(why_disabled).clicked(){open=Some(true);}
+    ui.add_space(space::L);
+    if widgets::button(ui,t,rules::chat_button_label(s.chat.opening(),s.chat.is_open()),enabled,Look::SECONDARY.wide(width)).on_disabled_hover_text(why_disabled).clicked(){open=Some(false);}
     if let Some(explain)=open{s.chat.open(cx,explain);}
     error_notice(ui,t,s.chat.error(),10.0);
     // The chat lays itself out with the app's normal spacing.
