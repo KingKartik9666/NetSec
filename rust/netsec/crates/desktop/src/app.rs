@@ -63,9 +63,25 @@ fn wave_swallows(event:&egui::Event,below:f32)->bool{
 struct PendingTheme{preference:prefs::Theme,origin:Pos2,shot:ShotSlot,asked:f64}
 struct Wave{old:OldFrame,origin:Pos2,started:f64}
 /// The frame before the theme change: a texture under Legacy's circle, or on the GPU for Modern's spread.
-enum OldFrame{Texture(egui::TextureHandle),Spread(crate::spread::Old)}
-impl Wave{fn spreads(&self)->bool{matches!(self.old,OldFrame::Spread(_))}}
-struct PendingPage{go:Go,shot:Option<ShotSlot>,asked:f64}
+enum OldFrame{Texture(egui::TextureHandle),Spread(Spreading)}
+/// Modern's spread, fixed when it starts: its length, whether it moves (a spread) or only fades, the old frame's
+/// blur, what the live frame looked like (scroll, zoom, window position), and when an early finish began.
+struct Spreading{old:crate::spread::Old,length:f64,moving:bool,sigma:f32,scroll:f32,ppp:f32,window:Option<Pos2>,finish:Option<f64>}
+impl Wave{
+    fn spreads(&self)->bool{matches!(self.old,OldFrame::Spread(_))}
+    /// Finishes a spread early with a short fade (anything else ignores this).
+    fn finish(&mut self,now:f64){if let OldFrame::Spread(s)=&mut self.old{s.finish.get_or_insert(now);}}
+}
+/// An early finish of Modern's spread fades the rest of the old frame out over this long.
+const SPREAD_FINISH:f64=0.15;
+/// Input that ends Modern's spread early: it never drops input, but nothing may move under the frozen frame.
+fn interrupts_spread(event:&egui::Event)->bool{
+    matches!(event,egui::Event::PointerButton{pressed:true,..}|egui::Event::MouseWheel{..}|egui::Event::Key{pressed:true,..}
+        |egui::Event::Zoom(_)|egui::Event::Text(_)|egui::Event::Paste(_))
+}
+fn window_position(ctx:&egui::Context)->Option<Pos2>{ctx.input(|i|i.viewport().outer_rect.map(|r|r.min))}
+/// `after_spread`: asked during Modern's spread, so the capture waits until the spread has finished.
+struct PendingPage{go:Go,shot:Option<ShotSlot>,asked:f64,after_spread:bool}
 /// The frozen outgoing page: the screenshot region below the header (`crop`), as a blur pyramid (full resolution
 /// first, each with the texture coordinate where the region ends). It never moves.
 struct Outgoing{levels:Vec<(egui::TextureHandle,egui::Vec2)>,crop:egui::Rect,started:f64,
@@ -119,7 +135,8 @@ impl NetSecApp{
         ctx.options_mut(|o|o.input_options.line_scroll_speed=100.0*lines as f32/3.0);
         let data=crate::paths::data_dir();let preference=prefs::load(&data);let look=prefs::load_look(&data);let glass=prefs::load_glass(&data);
         let composited=cc.wgpu_render_state.as_ref().is_some_and(|s|s.adapter.get_info().backend==eframe::wgpu::Backend::Dx12);
-        let spread=cc.wgpu_render_state.as_ref().is_some_and(|s|{crate::spread::install(s);true});
+        // Modern (and so its theme spread) needs DirectX 12; other renderers keep the plain crossfade.
+        let spread=composited&&cc.wgpu_render_state.as_ref().is_some_and(|s|{crate::spread::install(s);true});
         let build=platform::windows_build();
         let blocker=look_blocker(build,composited);
         let modern=look==prefs::Look::Modern&&blocker.is_none();
@@ -152,8 +169,9 @@ impl NetSecApp{
     fn request_theme(&mut self,ctx:&egui::Context,preference:prefs::Theme,origin:Pos2,t:&Theme){
         if preference==self.preference||self.pending_theme.is_some(){return;}
         if theme::resolves_dark(ctx,preference)!=t.dark{
-            // A running wave finishes at once before the next one starts.
-            self.wave=None;
+            // Legacy's wave ends at once (its ring would freeze into the capture). Modern's spread keeps painting, so the
+            // capture holds exactly the mix on screen and the next spread starts from it.
+            if !self.wave.as_ref().is_some_and(Wave::spreads){self.wave=None;}
             self.pending_theme=Some(PendingTheme{preference,origin,shot:shot_slot(ctx),asked:ctx.input(|i|i.time)});
         }else{self.apply_theme(ctx,preference);}
     }
@@ -172,8 +190,15 @@ impl NetSecApp{
             // See-through: the frame holds the old theme's tint over the desktop, and the new page paints its own tint
             // under the crossfade; take the old tint out so the two do not stack into a darker frame.
             // Modern mixes the frames exactly on the GPU, tint and all, so its frame goes up untouched.
-            let spread=if self.styled_modern&&self.spread{render.and_then(|r|crate::spread::upload(r,&image))}else{None};
-            let old=match spread{Some(old)=>OldFrame::Spread(old),None=>{
+            let t=self.theme(ctx);let moving=t.moves();
+            let levels=if moving{crate::spread::LEVELS}else{1};
+            let spread=if self.styled_modern&&self.spread{render.and_then(|r|crate::spread::upload(r,&image,levels))}else{None};
+            let old=match spread{Some(old)=>{
+                let length=if moving{crate::spread::SPREAD}else if t.motion{MODERN_THEME_FADE}else{WAVE_FADE};
+                // Where the frame holds the blurred desktop, the old theme diffuses no further than it (as page changes do).
+                let sigma=if !moving{0.0}else if self.drawn_behind&&t.clear>=1.0{crate::spread::SIGMA.min(theme::glass_blur(t.glass))}else{crate::spread::SIGMA};
+                OldFrame::Spread(Spreading{old,length,moving,sigma,scroll:self.scroll_y,ppp:ctx.pixels_per_point(),window:window_position(ctx),finish:None})
+            },None=>{
                 let old=self.theme(ctx);
                 let mut image=Arc::unwrap_or_clone(image);
                 if old.see_through(){motion::remove_tint(&mut image,old.page());}
@@ -191,18 +216,22 @@ impl NetSecApp{
     /// gradient while the old one diffuses away (`spread`). Reduced motion: a 200 ms crossfade; battery saver (and a
     /// see-through Legacy frame): a 250 ms one.
     fn paint_wave(&mut self,ctx:&egui::Context,t:&Theme){
-        let Some(wave)=&self.wave else{return};
+        let (scroll,styled_modern)=(self.scroll_y,self.styled_modern);
+        let Some(wave)=&mut self.wave else{return};
         let now=ctx.input(|i|i.time);
         let screen=ctx.content_rect();
-        if let OldFrame::Spread(old)=&wave.old{
+        if let OldFrame::Spread(s)=&mut wave.old{
             let ppp=ctx.pixels_per_point();
-            // A resize mid-change: the old frame no longer lines up, so the new theme simply stays.
-            let fits=old.size().iter().zip([screen.width(),screen.height()]).all(|(&px,pt)|((pt*ppp).round()-px as f32).abs()<=1.0);
-            let length=if t.moves(){crate::spread::SPREAD}else if t.motion{MODERN_THEME_FADE}else{WAVE_FADE};
-            let p=((now-wave.started)/length) as f32;
-            if p>=1.0||!fits{self.wave=None;return;}
-            let frame=if t.moves(){crate::spread::Frame::spreading(screen,wave.origin,p,crate::spread::SIGMA)}else{crate::spread::Frame::fading(motion::ease_ui(p))};
-            ctx.layer_painter(LayerId::new(Order::Debug,egui::Id::unique("netsec-theme-spread"))).add(crate::spread::shape(screen,old,ppp,frame));
+            // Anything that moves the live frame under the frozen one (a scroll, zoom, resize or moved window, or a
+            // change of look or of motion setting) finishes the spread with a short fade: no ghost, no cut.
+            let fits=s.old.size().iter().zip([screen.width(),screen.height()]).all(|(&px,pt)|((pt*ppp).round()-px as f32).abs()<=1.0);
+            if !fits||ppp!=s.ppp||(scroll-s.scroll).abs()>0.5||window_position(ctx)!=s.window||!styled_modern||t.moves()!=s.moving{s.finish.get_or_insert(now);}
+            let p=((now-wave.started)/s.length) as f32;
+            let f=s.finish.map_or(0.0,|at|((now-at)/SPREAD_FINISH) as f32);
+            if p>=1.0||f>=1.0{self.wave=None;return;}
+            let frame=if s.moving{crate::spread::Frame::spreading(screen,wave.origin,p,s.sigma)}else{crate::spread::Frame::fading(motion::ease_ui(p))};
+            let frame=frame.finishing(motion::ease_ui(f));
+            ctx.layer_painter(LayerId::new(Order::Debug,egui::Id::unique("netsec-theme-spread"))).add(crate::spread::shape(screen,&s.old,ppp,frame));
             ctx.request_repaint();return;
         }
         let OldFrame::Texture(texture)=&wave.old else{return};
@@ -234,20 +263,27 @@ impl NetSecApp{
         // A newer navigation during a transition keeps the old outgoing page on screen until the new capture arrives:
         // that capture holds it, partly faded, so the hand-over is seamless instead of a one-frame cut.
         // Reduced motion still crossfades (web: the old page fades over 160 ms), so it captures the frame too.
-        let shot=Some(shot_slot(ctx));
-        self.pending_page=Some(PendingPage{go,shot,asked:ctx.input(|i|i.time)});
+        // During Modern's theme spread the capture waits for it to finish (a short fade), so it holds one theme,
+        // header and title bar included.
+        let now=ctx.input(|i|i.time);
+        let after_spread=match &mut self.wave{Some(wave) if wave.spreads()=>{wave.finish(now);true},_=>false};
+        let shot=(!after_spread).then(||shot_slot(ctx));
+        self.pending_page=Some(PendingPage{go,shot,asked:now,after_spread});
     }
 
     /// Completes a pending navigation once its screenshot has arrived (or after 0.3 s if it never does).
     fn advance_page(&mut self,ctx:&egui::Context){
-        let Some(pending)=&self.pending_page else{return};
+        let Some(pending)=&mut self.pending_page else{return};
         let now=ctx.input(|i|i.time);
+        if pending.after_spread{
+            if !self.wave.as_ref().is_some_and(Wave::spreads){pending.after_spread=false;pending.shot=Some(shot_slot(ctx));pending.asked=now;}
+            ctx.request_repaint();return;
+        }
         let image=pending.shot.as_ref().and_then(|s|s.lock().expect("page shot").take());
         let ready=pending.shot.is_none()||image.is_some()||now-pending.asked>0.3;
         if !ready{ctx.request_repaint();return;}
         let go=pending.go;self.pending_page=None;
-        // Modern's theme spread stops here: its capture holds the change as far as it got, and the old frame must not
-        // ghost over the next page.
+        // A spread that began while the capture was on its way: its old frame must not ghost over the next page.
         if self.wave.as_ref().is_some_and(Wave::spreads){self.wave=None;}
         if let Some(image)=image{
             let screen=ctx.content_rect();
@@ -449,9 +485,15 @@ impl eframe::App for NetSecApp{
             // The scripted performance run owns the pointer and the wheel.
             if let Some(perf)=&mut self.perf{perf.input(raw_input);}
         }
-        if self.wave.as_ref().is_some_and(|w|{let t=self.theme(ctx);t.moves()&&(w.spreads()||!t.see_through())}){
-            let below=ctx.content_rect().top()+chrome::TITLE_BAR;
-            raw_input.events.retain(|e|!wave_swallows(e,below));
+        let t=self.theme(ctx);
+        match &mut self.wave{
+            // Modern's spread never drops input: a press, key, wheel or zoom finishes it early with a short fade.
+            Some(wave) if wave.spreads()=>if raw_input.events.iter().any(interrupts_spread){wave.finish(raw_input.time.unwrap_or_else(||ctx.input(|i|i.time)));},
+            Some(_) if t.moves()&&!t.see_through()=>{
+                let below=ctx.content_rect().top()+chrome::TITLE_BAR;
+                raw_input.events.retain(|e|!wave_swallows(e,below));
+            }
+            _=>{}
         }
     }
 
@@ -971,5 +1013,12 @@ fn pack_line(pack:&Snapshot)->String{
         assert!(!wave_swallows(&press(12.0,true),36.0),"the window controls stay live");
         assert!(!wave_swallows(&press(200.0,false),36.0),"a release still ends a press begun before the wave");
         assert!(!wave_swallows(&egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()},36.0));
+    }
+    #[test]fn the_spread_finishes_early_on_input_that_would_move_the_page(){
+        let press=|pressed:bool|egui::Event::PointerButton{pos:Pos2::new(300.0,200.0),button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+        let key=|pressed:bool|egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed,repeat:false,modifiers:Default::default()};
+        let wheel=egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Line,delta:egui::vec2(0.0,-1.0),phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Wheel,modifiers:Default::default()};
+        for event in [press(true),key(true),wheel,egui::Event::Zoom(1.1),egui::Event::Text("a".into())]{assert!(interrupts_spread(&event),"{event:?}");}
+        for event in [press(false),key(false),egui::Event::PointerMoved(Pos2::new(5.0,5.0)),egui::Event::WindowFocused(true)]{assert!(!interrupts_spread(&event),"{event:?}");}
     }
 }

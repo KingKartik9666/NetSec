@@ -33,4 +33,6 @@ windows = { version = "=0.62.2", features = ["Foundation", "Graphics", "Graphics
 tempfile = "3"
 # Already linked through wgpu; validates the theme spread's WGSL in a unit test.
 naga = { version = "30", features = ["wgsl-in"] }
+# Already linked through eframe; blocks on wgpu's device requests in the theme spread's GPU test.
+pollster = "1"
 egui_kittest = { version = "0.38", features = ["eframe"] }
