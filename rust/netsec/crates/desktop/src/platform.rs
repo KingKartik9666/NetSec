@@ -99,6 +99,45 @@ pub fn window_id(handle:&impl raw_window_handle::HasWindowHandle)->Option<isize>
 #[cfg(not(windows))]
 pub fn window_id(_handle:&impl raw_window_handle::HasWindowHandle)->Option<isize>{None}
 
+/// Whether a move of the window should repaint it (Modern's blur is drawn and must stay lined up with the desktop).
+static FOLLOW_MOVES:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub fn follow_moves(on:bool){FOLLOW_MOVES.store(on,std::sync::atomic::Ordering::Relaxed);}
+
+/// egui does not repaint when the window moves (the compositor shows the last frame at the new place), which would leave
+/// Modern's blur where the window was until something else repaints. This wraps the window procedure so a move
+/// repaints at once, while `follow_moves(true)`; nothing else changes. Installed once.
+#[cfg(windows)]
+pub fn watch_moves(handle:&impl raw_window_handle::HasWindowHandle,ctx:&egui::Context){
+    use std::sync::{OnceLock,atomic::{AtomicIsize,Ordering}};
+    use windows_sys::Win32::{Foundation::{HWND,LPARAM,LRESULT,WPARAM},UI::WindowsAndMessaging::{CallWindowProcW,SetWindowLongPtrW,GWLP_WNDPROC,SWP_NOMOVE,WINDOWPOS,WM_WINDOWPOSCHANGED,WNDPROC}};
+    static CONTEXT:OnceLock<egui::Context>=OnceLock::new();
+    static PREVIOUS:AtomicIsize=AtomicIsize::new(0);
+    unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wparam:WPARAM,lparam:LPARAM)->LRESULT{
+        if message==WM_WINDOWPOSCHANGED&&FOLLOW_MOVES.load(Ordering::Relaxed){
+            // SAFETY: for WM_WINDOWPOSCHANGED, lparam points to the WINDOWPOS Windows passes with the message.
+            let moved=lparam!=0&&unsafe{(*(lparam as *const WINDOWPOS)).flags}&SWP_NOMOVE==0;
+            // egui never calls into Windows while it holds its own lock, so asking for a repaint here cannot deadlock.
+            if moved{if let Some(ctx)=CONTEXT.get(){ctx.request_repaint();}}
+        }
+        // SAFETY: PREVIOUS holds the procedure this one replaced (set before this one was installed).
+        let previous:WNDPROC=unsafe{std::mem::transmute::<isize,WNDPROC>(PREVIOUS.load(Ordering::Relaxed))};
+        unsafe{CallWindowProcW(previous,hwnd,message,wparam,lparam)}
+    }
+    let Some(hwnd)=hwnd_of(handle) else{return};
+    if CONTEXT.set(ctx.clone()).is_err(){return;}
+    // SAFETY: hwnd is this process's live top-level window, on this (its own) thread. The previous procedure is stored
+    // before the new one can run: SetWindowLongPtrW returns it, and no message is dispatched in between.
+    unsafe{
+        let ours:unsafe extern "system" fn(HWND,u32,WPARAM,LPARAM)->LRESULT=procedure;
+        let old=windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd,GWLP_WNDPROC);
+        if old==0{return;}
+        PREVIOUS.store(old,Ordering::Relaxed);
+        SetWindowLongPtrW(hwnd,GWLP_WNDPROC,ours as usize as isize);
+    }
+}
+#[cfg(not(windows))]
+pub fn watch_moves(_handle:&impl raw_window_handle::HasWindowHandle,_ctx:&egui::Context){}
+
 /// The frameless window keeps Windows 11 rounded corners and the system drop shadow, and its border follows the
 /// theme. No system backdrop (owner, 16 Dec: no Windows Acrylic): the Modern look's see-through and blur are the app's
 /// own. Best effort: older Windows versions ignore the attributes.
@@ -143,10 +182,11 @@ pub fn clear_window_surface(_handle:&impl raw_window_handle::HasWindowHandle){}
 /// Why the Modern look cannot be shown here, as a sentence for Settings, or `None` when it can. `composited`: the
 /// renderer runs on DirectX 12 with a transparent swap chain.
 pub fn modern_blocker(build:u32,transparency:bool,high_contrast:bool,composited:bool)->Option<&'static str>{
-    if build<22621{Some("Needs Windows 11, version 22H2 or later.")}
-    else if high_contrast{Some("Unavailable while a contrast theme is on.")}
+    // Settings shows these after "Modern is unavailable."
+    if build<22621{Some("It needs Windows 11, version 22H2 or later.")}
+    else if high_contrast{Some("A contrast theme is on.")}
     else if !transparency{Some("Turn on Transparency effects in Windows Settings › Personalization › Colors.")}
-    else if !composited{Some("Needs DirectX 12 graphics.")}
+    else if !composited{Some("It needs DirectX 12 graphics.")}
     else{None}
 }
 

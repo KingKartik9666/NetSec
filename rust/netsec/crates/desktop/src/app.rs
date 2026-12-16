@@ -93,8 +93,10 @@ pub struct NetSecApp{
     look:prefs::Look,composited:bool,build:u32,blocker:Option<&'static str>,blocker_checked:f64,clear:f32,clear_last:Option<f64>,
     styled_modern:bool,
     /// Modern's Glass slider, 0 (Clear) to 1 (Matte); the blurred capture of the screen behind the window, the window's
-    /// handle, and whether last frame's capture covered the whole window.
-    glass:f32,behind:crate::capture::Behind,window:Option<isize>,covered:bool,
+    /// handle, and whether last frame's capture was drawn and covered the whole window.
+    glass:f32,behind:crate::capture::Behind,window:Option<isize>,drawn_behind:bool,covered:bool,
+    /// When the Glass value last changed and has not been saved yet.
+    glass_changed:Option<f64>,
     #[cfg(debug_assertions)]shots:Option<crate::devshots::DevShots>,
     /// Debug builds: the frame-time log (`NETSEC_DEV_FRAMETIMES`) and the scripted performance run (`NETSEC_DEV_PERF`).
     #[cfg(debug_assertions)]frames:Option<crate::devshots::FrameLog>,
@@ -126,12 +128,13 @@ impl NetSecApp{
             pending_page:None,outgoing:None,entered:f64::NEG_INFINITY,dir:1.0,to_top:false,pending_theme:None,wave:None,restyle:false,
             ring:0.0,outro:None,arrived:false,first_entry:false,
             look,composited,build,blocker,blocker_checked:0.0,clear:if modern{1.0}else{0.0},clear_last:None,styled_modern:modern,veil:0.0,
-            glass,behind:Default::default(),window:platform::window_id(cc),covered:false,
+            glass,behind:Default::default(),window:platform::window_id(cc),drawn_behind:false,covered:false,glass_changed:None,
             #[cfg(debug_assertions)]shots:crate::devshots::DevShots::from_env(),
             #[cfg(debug_assertions)]frames:crate::devshots::FrameLog::from_env(),
             #[cfg(debug_assertions)]perf:crate::devshots::Perf::from_env()};
         if composited{platform::clear_window_surface(cc);}
         platform::style_window(cc,theme::resolves_dark(&ctx,preference));
+        platform::watch_moves(cc,&ctx);
         app.start_boot(&ctx);
         app
     }
@@ -315,21 +318,24 @@ impl NetSecApp{
     }
 
     /// Modern's blur: the captured screen behind the window, drawn first on the background layer (under the page tint)
-    /// and lined up with where the window sits on the monitor. Returns whether it covers the whole window.
-    fn paint_behind(&mut self,ctx:&egui::Context,t:&Theme)->bool{
+    /// and lined up with where the window sits on the monitor. Returns whether it was drawn, and whether it covers the
+    /// whole window.
+    fn paint_behind(&mut self,ctx:&egui::Context,t:&Theme)->(bool,bool){
         let minimized=ctx.input(|i|i.viewport().minimized.unwrap_or(false));
         let ppp=ctx.pixels_per_point();
-        let on=crate::capture::wanted(t.clear,t.glass,minimized);
-        let Some((texture,monitor))=self.behind.update(ctx,self.window,on,theme::glass_blur(t.glass)*ppp,t.saver) else{return false};
-        let Some(origin)=self.window.and_then(crate::capture::client_origin) else{return false};
+        let on=crate::capture::wanted(t.clear,t.glass);
+        let shown=self.behind.update(ctx,self.window,on,minimized,theme::glass_blur(t.glass)*ppp,t.saver);
+        platform::follow_moves(shown.is_some());
+        let Some((texture,monitor))=shown else{return (false,false)};
+        let Some(origin)=self.window.and_then(crate::capture::client_origin) else{return (false,false)};
         let screen=ctx.content_rect();
         let size=[(screen.width()*ppp).round() as i32,(screen.height()*ppp).round() as i32];
-        let Some((rect,uv))=crate::capture::placement(origin,size,monitor,ppp) else{return false};
+        let Some((rect,uv))=crate::capture::placement(origin,size,monitor,ppp) else{return (false,false)};
         let rect=rect.translate(screen.min.to_vec2());
         let mut mesh=egui::Mesh::with_texture(texture);
         mesh.add_rect_with_uv(rect,uv,Color32::WHITE.gamma_multiply(t.clear));
         ctx.layer_painter(LayerId::background()).add(egui::Shape::mesh(mesh));
-        rect.expand(1.0).contains_rect(screen)
+        (true,rect.expand(1.0).contains_rect(screen))
     }
 
     /// Keeps the look current: rechecks what Windows allows, eases the see-through amount toward the chosen look,
@@ -346,6 +352,17 @@ impl NetSecApp{
         }
         let modern=self.clear>=0.5;
         if modern!=self.styled_modern{self.styled_modern=modern;theme::apply(ctx,self.preference,modern);}
+    }
+
+    /// Saves the Glass value once it has rested for half a second with no button held (a drag, a held arrow key or a
+    /// screen reader's steps write the file once, not on every step), and on exit. A value changed by a drag that ended
+    /// somewhere else (the slider left the screen mid-drag) is saved the same way.
+    fn save_glass_when_settled(&mut self,ctx:&egui::Context){
+        let Some(changed)=self.glass_changed else{return};
+        let (now,held)=ctx.input(|i|(i.time,i.pointer.any_down()||!i.keys_down.is_empty()));
+        if !held&&now-changed>=0.5{
+            let _=prefs::save_glass(&self.data,self.glass);self.glass_changed=None;
+        }else{ctx.request_repaint_after(Duration::from_millis(500));}
     }
 
     fn refresh_catalog(&mut self,ctx:&egui::Context){
@@ -422,6 +439,7 @@ impl eframe::App for NetSecApp{
             if log.note.is_none(){log.note=frame.wgpu_render_state().map(|s|{let a=s.adapter.get_info();format!("adapter: {} ({:?}, {:?}), pixels per point {}",a.name,a.device_type,a.backend,ctx.pixels_per_point())});}
         }
         self.handle_close(&ctx);
+        self.save_glass_when_settled(&ctx);
         self.advance_theme(&ctx);
         self.advance_page(&ctx);
         self.update_look(&ctx);
@@ -444,7 +462,7 @@ impl eframe::App for NetSecApp{
         #[allow(unused_mut)]let mut forced:Option<(Snapshot,bool)>=None;
         #[cfg(debug_assertions)]if ready{forced=self.stage_scene(&ctx);self.drive_perf(&ctx);self.dev_look_flip(&ctx);}
         let t=self.theme(&ctx);
-        self.covered=self.paint_behind(&ctx,&t);
+        (self.drawn_behind,self.covered)=self.paint_behind(&ctx,&t);
         let t=self.theme(&ctx);
         let home=ready&&forced.is_none()&&self.page==Page::Home;
         let backdrop=self.backdrop.begin(&ctx,&t,home,self.scroll_y);
@@ -472,6 +490,7 @@ impl eframe::App for NetSecApp{
 
     fn on_exit(&mut self){
         #[cfg(debug_assertions)]if let Some(log)=&mut self.frames{log.write();}
+        if self.glass_changed.take().is_some(){let _=prefs::save_glass(&self.data,self.glass);}
         if let Some(pack)=&self.pack{pack.suspend(Duration::from_secs(2));}
         if let Some(bridge)=&self.bridge{netsec_runtime::service::shutdown(&bridge.app);}
     }
@@ -631,7 +650,7 @@ impl NetSecApp{
                                     theme_to=Some((preference,origin));
                                 }
                                 if look!=self.look{self.look=look;let _=prefs::save_look(&self.data,look);}
-                                if glass!=self.glass{self.glass=glass;ctx.request_repaint();}
+                                if glass!=self.glass{self.glass=glass;self.glass_changed=Some(now);ctx.request_repaint();}
                                 help=chrome::footer(ui,t);
                             });
                         });

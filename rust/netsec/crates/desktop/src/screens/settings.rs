@@ -84,17 +84,17 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
                     if widgets::segmented(ui,&t,"settings-look",&mut look,&[(prefs::Look::Modern,"Modern"),(prefs::Look::Legacy,"Legacy")]){*cx.look=look;}
                 });
                 if let Some(reason)=cx.look_blocker{ui.add_space(10.0);intro(ui,&t,&format!("Modern is unavailable. {reason}"));}
-                // Modern only: how much of the desktop shows through, at any percentage (owner, 16 Dec). Saved when a
-                // drag ends or on each click or key step.
+                // Modern only: how much of the desktop shows through, at any percentage (owner, 16 Dec). The window
+                // saves it once the value has rested (see `NetSecApp::save_glass_when_settled`).
                 if look==prefs::Look::Modern{
                     ui.add_space(22.0);
-                    let response=widgets::glass_slider(ui,&t,"settings-glass","Glass",cx.glass,&[(0.0,"Clear"),(theme::GLASS_DEFAULT,"Blur"),(1.0,"Matte")]);
-                    if response.drag_stopped()||(response.changed()&&!response.dragged()){let _=prefs::save_glass(cx.data_dir,*cx.glass);}
+                    widgets::glass_slider(ui,&t,"settings-glass","Glass",cx.glass,&[(0.0,"Clear"),(theme::GLASS_DEFAULT,"Blur"),(1.0,"Matte")]);
                     ui.add_space(12.0);
                     match cx.blur_failure{
                         Some(reason)=>intro(ui,&t,&format!("The blur is unavailable. {reason} The slider sets the tint only.")),
-                        None=>intro(ui,&t,"To blur, NetSec captures the screen behind its window. While the glass is between Clear and Matte, \
-                            screenshots, recordings and screen sharing show what is behind NetSec instead of NetSec."),
+                        None=>intro(ui,&t,"To blur, NetSec captures the screen and blurs the part under its window, so a window in front of \
+                            NetSec can show in the blur too. While the glass is between Clear and Matte, screenshots, recordings and screen \
+                            sharing show what is behind NetSec instead of NetSec."),
                     }
                 }
             }else{

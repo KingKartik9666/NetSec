@@ -7,37 +7,61 @@
 //!    the GPU to the mip level that suits the blur, finishes the blur on the CPU and hands the image to the window;
 //! 3. draws that image under the page tint, mapped to where the window sits on the monitor.
 //!
+//! The capture is of the whole monitor, so a window or notification in front of NetSec shows in the blur as well.
 //! Clear, Matte and the Legacy look never capture. If the exclusion or the capture is refused the blur stays off for
 //! the session and the slider only sets the tint (capturing without the exclusion would blur the window into itself).
 use egui::{Pos2,Rect};
 use std::sync::{Arc,Condvar,Mutex};
 use std::time::Duration;
 
-/// Whether the blur is wanted: the Modern look (or the ease into it) with the slider strictly between Clear and Matte,
-/// and a window on screen.
-pub fn wanted(clear:f32,glass:f32,minimized:bool)->bool{clear>0.0&&glass>0.0&&glass<1.0&&!minimized}
+/// Whether the blur is wanted: the Modern look (or the ease into it) with the slider strictly between Clear and Matte.
+/// The slider moves in whole percents, so "strictly between" is what its label shows (1 % to 99 %).
+pub fn wanted(clear:f32,glass:f32)->bool{clear>0.0&&glass>0.0&&glass<1.0}
 
 /// The mip level to read back for a blur of `sigma` physical pixels, and the blur left to do there. Each level halves
 /// the image; the level is the smallest at which at least 1.5 pixels of blur remain, so the image is smooth before
 /// it is scaled up again. Shrinking (a box per level) and the bilinear scale-up add about a quarter of a level pixel of
-/// variance, which the remainder leaves out.
-pub fn level_for(sigma:f32,levels:u32)->(u32,f32){
-    if sigma<=0.5{return (0,0.0);}
-    let mut level=0;
+/// variance, which the remainder leaves out. `lowest` is the first level small enough to upload as one texture.
+pub fn level_for(sigma:f32,levels:u32,lowest:u32)->(u32,f32){
+    let mut level=lowest.min(levels.saturating_sub(1));
+    if sigma<=0.5{return (level,0.0);}
     while level+1<levels&&sigma/((1u32<<(level+1)) as f32)>=1.5{level+=1;}
     let at=sigma/((1u32<<level) as f32);
     (level,(at*at-if level>0{0.25}else{0.0}).max(0.0).sqrt())
 }
 
-/// A Gaussian blur of `sigma` pixels on an opaque RGBA image, as three box blurs each way (edges clamp).
-pub fn blur(rgba:&mut [u8],w:usize,h:usize,sigma:f32){
-    if sigma<0.3||w==0||h==0{return;}
-    let mut scratch=vec![0u8;rgba.len()];
+/// The first mip level of a `size` image whose sides both fit `max_side` (the renderer's texture limit).
+pub fn lowest_level(size:(u32,u32),max_side:u32)->u32{
+    let mut level=0;
+    while level<31&&((size.0>>level).max(size.1>>level))>max_side.max(1){level+=1;}
+    level
+}
+
+/// A Gaussian blur of `sigma` pixels on an opaque RGBA image, as three box blurs each way (edges clamp). `scratch` is
+/// reused between calls. Rows are summed with a sliding window and columns with one running sum per column, so both
+/// passes read memory in order; large images split their rows over a few threads.
+pub fn blur(rgba:&mut [u8],w:usize,h:usize,sigma:f32,scratch:&mut Vec<u8>){
+    if sigma<0.3||w==0||h==0||rgba.len()<w*h*4{return;}
+    scratch.resize(rgba.len(),0);
     for size in box_sizes(sigma){
         let r=(size-1)/2;
-        box_pass(rgba,&mut scratch,w,h,r,true);
-        box_pass(&scratch,rgba,w,h,r,false);
+        split_rows(rgba,scratch,w,h,|src,dst,y0,y1|box_rows(&src[y0*w*4..y1*w*4],dst,w,r));
+        split_rows(scratch,rgba,w,h,|src,dst,y0,y1|box_cols(src,dst,w,h,r,y0,y1));
     }
+}
+
+/// Runs `pass(src, rows y0..y1 of dst, y0, y1)` over `dst` in horizontal bands, on up to four threads for a large image.
+fn split_rows(src:&[u8],dst:&mut [u8],w:usize,h:usize,pass:impl Fn(&[u8],&mut [u8],usize,usize)+Sync){
+    let threads=if w*h>=512*512{std::thread::available_parallelism().map_or(1,|n|n.get()).min(4)}else{1};
+    if threads<=1{pass(src,&mut dst[..w*h*4],0,h);return;}
+    let band=h.div_ceil(threads);
+    std::thread::scope(|scope|{
+        for (i,rows) in dst[..w*h*4].chunks_mut(band*w*4).enumerate(){
+            let (y0,pass)=(i*band,&pass);
+            let y1=(y0+band).min(h);
+            scope.spawn(move||pass(src,rows,y0,y1));
+        }
+    });
 }
 
 /// Three box widths (odd) whose successive application approximates a Gaussian of `sigma` (Kovesi, "Fast almost-Gaussian
@@ -51,21 +75,35 @@ fn box_sizes(sigma:f32)->[usize;3]{
     [0,1,2].map(|i|if i<m{lower as usize}else{(lower+2) as usize})
 }
 
-/// One box blur of radius `r` along rows (`horizontal`) or columns, from `src` into `dst`; alpha is left opaque.
-fn box_pass(src:&[u8],dst:&mut [u8],w:usize,h:usize,r:usize,horizontal:bool){
-    let (lines,len,step,stride)=if horizontal{(h,w,4,w*4)}else{(w,h,w*4,4)};
-    let div=(2*r+1) as u32;
-    for line in 0..lines{
-        let base=line*stride;
-        let at=|k:isize,c:usize|src[base+(k.clamp(0,len as isize-1) as usize)*step+c] as u32;
-        for c in 0..3{
-            let mut sum:u32=(-(r as isize)..=r as isize).map(|k|at(k,c)).sum();
-            for k in 0..len{
-                dst[base+k*step+c]=((sum+div/2)/div) as u8;
-                sum+=at(k as isize+r as isize+1,c);sum-=at(k as isize-r as isize,c);
-            }
+/// One box blur of radius `r` along each row of `src` into the same rows of `dst`; alpha is left opaque.
+fn box_rows(src:&[u8],dst:&mut [u8],w:usize,r:usize){
+    let (div,last)=((2*r+1) as u32,w-1);
+    for (s,d) in src.chunks_exact(w*4).zip(dst.chunks_exact_mut(w*4)){
+        let mut sum=[0u32;3];
+        for k in 0..=2*r{let i=k.saturating_sub(r).min(last)*4;for c in 0..3{sum[c]+=s[i+c] as u32;}}
+        for (x,out) in d.chunks_exact_mut(4).enumerate(){
+            for c in 0..3{out[c]=((sum[c]+div/2)/div) as u8;}
+            out[3]=255;
+            let (add,sub)=((x+r+1).min(last)*4,x.saturating_sub(r)*4);
+            for c in 0..3{sum[c]=sum[c]+s[add+c] as u32-s[sub+c] as u32;}
         }
-        for k in 0..len{dst[base+k*step+3]=255;}
+    }
+}
+
+/// One box blur of radius `r` down the columns of the whole `src` image, writing its rows `y0..y1` into `dst` (which
+/// holds just those rows). One running sum per column and channel, moved a row at a time.
+fn box_cols(src:&[u8],dst:&mut [u8],w:usize,h:usize,r:usize,y0:usize,y1:usize){
+    let (div,row,last)=((2*r+1) as u32,w*4,h-1);
+    let line=|y:usize|&src[y*row..(y+1)*row];
+    let mut sum=vec![0u32;w*3];
+    for k in 0..=2*r{
+        let y=(y0+k).saturating_sub(r).min(last);
+        for (s,p) in sum.chunks_exact_mut(3).zip(line(y).chunks_exact(4)){for c in 0..3{s[c]+=p[c] as u32;}}
+    }
+    for (y,out) in (y0..y1).zip(dst.chunks_exact_mut(row)){
+        for (o,s) in out.chunks_exact_mut(4).zip(sum.chunks_exact(3)){for c in 0..3{o[c]=((s[c]+div/2)/div) as u8;}o[3]=255;}
+        let (add,sub)=(line((y+r+1).min(last)),line(y.saturating_sub(r)));
+        for ((s,a),b) in sum.chunks_exact_mut(3).zip(add.chunks_exact(4)).zip(sub.chunks_exact(4)){for c in 0..3{s[c]=s[c]+a[c] as u32-b[c] as u32;}}
     }
 }
 
@@ -82,12 +120,15 @@ pub fn placement(origin:[i32;2],size:[i32;2],monitor:[i32;4],ppp:f32)->Option<(R
     Some((Rect::from_min_max(local(l,t),local(r,b)),Rect::from_min_max(uv(l,t),uv(r,b))))
 }
 
-/// What the window asks of the worker.
+/// What the window asks of the worker. `every` is the shortest time between two reads of the screen; `epoch` counts the
+/// times the window has been left out of capture, so the worker never uses a frame from before the latest exclusion;
+/// `max_side` is the renderer's texture limit.
 #[derive(Clone,Copy,PartialEq,Debug)]
-struct Want{hwnd:isize,sigma:f32,every:Duration,run:bool,quit:bool}
+struct Want{hwnd:isize,sigma:f32,every:Duration,run:bool,quit:bool,epoch:u32,max_side:u32}
 
-/// One blurred capture: the image and the monitor it covers (physical desktop pixels: left, top, right, bottom).
-struct Shot{image:egui::ColorImage,monitor:[i32;4]}
+/// One blurred capture: the image, the monitor it covers (physical desktop pixels: left, top, right, bottom) and the
+/// exclusion it was captured under.
+struct Shot{image:egui::ColorImage,monitor:[i32;4],epoch:u32}
 
 #[derive(Default)]
 struct State{want:Option<Want>,shot:Option<Shot>,error:Option<String>}
@@ -105,21 +146,26 @@ pub struct Behind{
     failed:Option<String>,
     texture:Option<egui::TextureHandle>,
     monitor:[i32;4],
+    epoch:u32,
 }
 
 impl Behind{
-    /// Called every frame. `on`: the blur is wanted (see `wanted`); `sigma`: its strength in physical pixels; `saver`: on
-    /// battery. Returns the texture to draw and the monitor it covers, once the first image has arrived. The screen
-    /// behind is read at most 30 times a second, 15 without focus and 10 on battery.
-    pub fn update(&mut self,ctx:&egui::Context,hwnd:Option<isize>,on:bool,sigma:f32,saver:bool)->Option<(egui::TextureId,[i32;4])>{
+    /// Called every frame. `on`: the blur is wanted (see `wanted`); `paused`: the window is minimised (the exclusion and
+    /// the last image stay, so the restored window shows the blur at once while capture resumes); `sigma`: its strength
+    /// in physical pixels; `saver`: on battery. Returns the texture to draw and the monitor it covers, once the first
+    /// image has arrived. The screen behind is read at most 30 times a second, 15 without focus and 10 on battery
+    /// (a full-size read, for a light blur, at most 15), also while the slider is being dragged.
+    pub fn update(&mut self,ctx:&egui::Context,hwnd:Option<isize>,on:bool,paused:bool,sigma:f32,saver:bool)->Option<(egui::TextureId,[i32;4])>{
         let on=on&&self.failed.is_none();
         let Some(hwnd)=hwnd else{return None};
         if on&&!self.excluded{
-            if exclude(hwnd,true){self.excluded=true;}else{self.failed=Some("Windows did not let NetSec leave its window out of screen capture.".into());return None;}
+            if exclude(hwnd,true){self.excluded=true;self.epoch=self.epoch.wrapping_add(1);}
+            else{self.failed=Some("Windows did not let NetSec leave its window out of screen capture.".into());return None;}
         }
         if !on&&self.excluded{exclude(hwnd,false);self.excluded=false;}
-        let focused=ctx.input(|i|i.viewport().focused.unwrap_or(true));
-        let want=Want{hwnd,sigma,every:Duration::from_millis(if saver{100}else if focused{33}else{66}),run:on,quit:false};
+        let (focused,max_side)=ctx.input(|i|(i.viewport().focused.unwrap_or(true),i.max_texture_side));
+        let want=Want{hwnd,sigma,every:Duration::from_millis(if saver{100}else if focused{33}else{66}),run:on&&!paused,quit:false,
+            epoch:self.epoch,max_side:max_side.min(u32::MAX as usize) as u32};
         let (shot,error)={
             let mut state=self.shared.state.lock().expect("capture state");
             if state.want!=Some(want){state.want=Some(want);self.shared.wake.notify_one();}
@@ -130,9 +176,10 @@ impl Behind{
             if self.excluded{exclude(hwnd,false);self.excluded=false;}
             self.texture=None;return None;
         }
-        if on&&!self.started{self.started=true;spawn(self.shared.clone(),ctx.clone());}
+        if want.run&&!self.started{self.started=true;spawn(self.shared.clone(),ctx.clone());}
         if !on{self.texture=None;return None;}
-        if let Some(shot)=shot{
+        // A frame from before the latest exclusion may hold the window itself: it is never shown.
+        if let Some(shot)=shot.filter(|s|s.epoch==self.epoch){
             self.monitor=shot.monitor;
             match &mut self.texture{
                 Some(texture)=>texture.set(shot.image,egui::TextureOptions::LINEAR),
@@ -149,7 +196,7 @@ impl Behind{
 impl Drop for Behind{
     fn drop(&mut self){
         if let Ok(mut state)=self.shared.state.lock(){
-            if let Some(want)=&mut state.want{want.quit=true;}else{state.want=Some(Want{hwnd:0,sigma:0.0,every:Duration::ZERO,run:false,quit:true});}
+            if let Some(want)=&mut state.want{want.quit=true;}else{state.want=Some(Want{hwnd:0,sigma:0.0,every:Duration::ZERO,run:false,quit:true,epoch:0,max_side:0});}
         }
         self.shared.wake.notify_one();
     }
@@ -201,7 +248,7 @@ fn spawn(shared:Arc<Shared>,_ctx:egui::Context){
 
 #[cfg(windows)]
 mod worker{
-    use super::{Shared,Shot,blur,level_for};
+    use super::{Shared,Shot,blur,level_for,lowest_level};
     use std::time::{Duration,Instant};
     use windows::{
         Foundation::TimeSpan,
@@ -217,8 +264,8 @@ mod worker{
         core::{HRESULT,Interface,Result,factory},
     };
 
-    /// A running capture of one monitor.
-    struct Live{monitor:HMONITOR,rect:[i32;4],pool:Direct3D11CaptureFramePool,session:GraphicsCaptureSession,size:SizeInt32}
+    /// A running capture of one monitor (at its desktop rectangle when started), begun under exclusion `epoch`.
+    struct Live{monitor:HMONITOR,rect:[i32;4],epoch:u32,pool:Direct3D11CaptureFramePool,session:GraphicsCaptureSession,size:SizeInt32}
     impl Drop for Live{fn drop(&mut self){let _=self.session.Close();let _=self.pool.Close();}}
 
     /// The last frame with its mip chain, and one CPU-readable texture per level read so far.
@@ -238,6 +285,8 @@ mod worker{
         borderless();
         let (mut live,mut chain)=(None::<Live>,Chain::default());
         let (mut fresh,mut done):(bool,Option<f32>)=(false,None);
+        // When the next read may happen, and the buffers each read reuses.
+        let (mut next_read,mut scratch)=(Instant::now(),Vec::new());
         loop{
             let want={
                 let mut state=shared.state.lock().expect("capture state");
@@ -250,13 +299,16 @@ mod worker{
             };
             if want.quit{return Ok(());}
             let monitor=unsafe{MonitorFromWindow(HWND(want.hwnd as *mut core::ffi::c_void),MONITOR_DEFAULTTONEAREST)};
-            if live.as_ref().is_none_or(|l|l.monitor!=monitor){
+            let rect=monitor_rect(monitor)?;
+            // A new monitor, a new resolution or arrangement (the same monitor at another rectangle), or a new exclusion
+            // (frames already pooled may show the window itself): start again.
+            if live.as_ref().is_none_or(|l|l.monitor!=monitor||l.rect!=rect||l.epoch!=want.epoch){
                 // The old capture closes before the new one opens.
                 drop(live.take());(chain,done)=(Chain::default(),None);
                 // The window has just been left out of capture; give the compositor a frame or two to apply that
                 // before the first image is taken (it would otherwise show the window blurred into itself).
                 std::thread::sleep(Duration::from_millis(60));
-                live=Some(start(&direct,monitor)?);
+                live=Some(start(&direct,monitor,rect,want.epoch)?);
             }
             let live=live.as_mut().expect("a capture");
             let mut newest=None;
@@ -278,21 +330,33 @@ mod worker{
                 }
                 frame.Close()?;
             }
-            if chain.texture.is_some()&&(fresh||done.is_none_or(|d|(d-want.sigma).abs()>0.25)){
-                let started=Instant::now();
-                let (level,rest)=level_for(want.sigma,chain.levels);
-                let (w,h,mut rgba)=chain.read(&device,&context,level)?;
-                blur(&mut rgba,w,h,rest);
-                let image=egui::ColorImage::from_rgba_unmultiplied([w,h],&rgba);
-                if let Ok(mut state)=shared.state.lock(){state.shot=Some(Shot{image,monitor:live.rect});}
+            let due=chain.texture.is_some()&&(fresh||done.is_none_or(|d|(d-want.sigma).abs()>0.25));
+            let now=Instant::now();
+            if due&&now>=next_read{
+                let (level,rest)=level_for(want.sigma,chain.levels,lowest_level(chain.size,want.max_side));
+                let mut image=chain.read(&device,&context,level)?;
+                let [w,h]=image.resolution();
+                blur(image.as_raw_mut(),w,h,rest,&mut scratch);
+                if let Ok(mut state)=shared.state.lock(){state.shot=Some(Shot{image,monitor:live.rect,epoch:live.epoch});}
                 ctx.request_repaint();
                 (fresh,done)=(false,Some(want.sigma));
-                // Full-size work (a light blur) is the costliest: it is never repeated faster than every 66 ms.
-                if level==0{std::thread::sleep(Duration::from_millis(66).saturating_sub(started.elapsed()));}
+                // Reads keep to the asked rate even while the slider moves (every move changes the request); full-size
+                // work, for a light blur, is the costliest and never comes faster than every 66 ms.
+                next_read=now+if level==0{want.every.max(Duration::from_millis(66))}else{want.every};
             }
+            // Wait for the next frame, a changed request, or the moment a read held back by the rate becomes due.
+            let wait=if due{next_read.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))}else{want.every};
             let state=shared.state.lock().expect("capture state");
-            let _=shared.wake.wait_timeout_while(state,want.every,|s|s.want==Some(want));
+            let _=shared.wake.wait_timeout_while(state,wait,|s|s.want==Some(want));
         }
+    }
+
+    /// The monitor's rectangle on the desktop, in physical pixels.
+    fn monitor_rect(monitor:HMONITOR)->Result<[i32;4]>{
+        let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+        unsafe{GetMonitorInfoW(monitor,&mut info).ok()?};
+        let r=info.rcMonitor;
+        Ok([r.left,r.top,r.right,r.bottom])
     }
 
     /// Asks once for capture without the yellow screen border (granted to desktop apps without a prompt); best effort.
@@ -303,10 +367,7 @@ mod worker{
         let _=request.GetResults();
     }
 
-    fn start(direct:&IDirect3DDevice,monitor:HMONITOR)->Result<Live>{
-        let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
-        unsafe{GetMonitorInfoW(monitor,&mut info).ok()?};
-        let r=info.rcMonitor;
+    fn start(direct:&IDirect3DDevice,monitor:HMONITOR,rect:[i32;4],epoch:u32)->Result<Live>{
         let item:GraphicsCaptureItem=unsafe{factory::<GraphicsCaptureItem,IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?};
         let size=item.Size()?;
         let pool=Direct3D11CaptureFramePool::CreateFreeThreaded(direct,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size)?;
@@ -315,7 +376,7 @@ mod worker{
         let _=session.SetIsBorderRequired(false);
         let _=session.SetMinUpdateInterval(TimeSpan{Duration:33*10_000});
         session.StartCapture()?;
-        Ok(Live{monitor,rect:[r.left,r.top,r.right,r.bottom],pool,session,size})
+        Ok(Live{monitor,rect,epoch,pool,session,size})
     }
 
     impl Chain{
@@ -340,27 +401,27 @@ mod worker{
             Ok(())
         }
 
-        /// Reads one level back as tightly packed RGBA: (width, height, pixels).
-        fn read(&mut self,device:&ID3D11Device,context:&ID3D11DeviceContext,level:u32)->Result<(usize,usize,Vec<u8>)>{
+        /// Reads one level back as an opaque image (BGRA swapped to RGBA straight into the image's own pixels).
+        fn read(&mut self,device:&ID3D11Device,context:&ID3D11DeviceContext,level:u32)->Result<egui::ColorImage>{
             let (w,h)=((self.size.0>>level).max(1),(self.size.1>>level).max(1));
             let slot=&mut self.staging[level as usize];
             if slot.is_none(){*slot=Some(texture(device,w,h,1,D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ.0 as u32,0)?);}
             let (Some(staging),Some(chained))=(slot.as_ref(),&self.texture) else{return Err(windows::core::Error::empty())};
             let row=w as usize*4;
-            let mut out=vec![0u8;row*h as usize];
+            let mut image=egui::ColorImage::filled([w as usize,h as usize],egui::Color32::BLACK);
+            let out=image.as_raw_mut();
             unsafe{
                 context.CopySubresourceRegion(staging,0,0,0,0,chained,level,None);
                 let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
                 context.Map(staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
-                for y in 0..h as usize{
+                for (y,dst) in out.chunks_exact_mut(row).enumerate(){
                     // SAFETY: the mapped level holds `h` rows of at least `row` bytes, `RowPitch` apart.
                     let src=std::slice::from_raw_parts((mapped.pData as *const u8).add(y*mapped.RowPitch as usize),row);
-                    let dst=&mut out[y*row..(y+1)*row];
-                    for (d,s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)){d.copy_from_slice(&[s[2],s[1],s[0],255]);}
+                    for (d,s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)){d[0]=s[2];d[1]=s[1];d[2]=s[0];}
                 }
                 context.Unmap(staging,0);
             }
-            Ok((w as usize,h as usize,out))
+            Ok(image)
         }
     }
 
@@ -378,24 +439,63 @@ mod worker{
     use super::*;
 
     #[test]fn the_blur_runs_only_between_clear_and_matte_in_modern(){
-        assert!(wanted(1.0,0.6,false));assert!(wanted(0.3,0.01,false));
-        assert!(!wanted(1.0,0.0,false),"Clear");assert!(!wanted(1.0,1.0,false),"Matte");
-        assert!(!wanted(0.0,0.6,false),"Legacy");assert!(!wanted(1.0,0.6,true),"minimised");
+        assert!(wanted(1.0,0.6));assert!(wanted(0.3,0.01));
+        assert!(!wanted(1.0,0.0),"Clear");assert!(!wanted(1.0,1.0),"Matte");
+        assert!(!wanted(0.0,0.6),"Legacy");
     }
 
     /// The level leaves at least 1.5 pixels of blur to finish (so the scaled-up image is smooth), and the total comes
     /// back to the requested strength.
     #[test]fn the_mip_level_leaves_a_smooth_remainder(){
-        assert_eq!(level_for(0.0,11),(0,0.0));
-        let (level,rest)=level_for(1.0,11);assert_eq!(level,0);assert!((rest-1.0).abs()<1e-6);
+        assert_eq!(level_for(0.0,11,0),(0,0.0));
+        let (level,rest)=level_for(1.0,11,0);assert_eq!(level,0);assert!((rest-1.0).abs()<1e-6);
         for sigma in [3.0f32,7.5,20.0,37.5,45.0]{
-            let (level,rest)=level_for(sigma,11);
+            let (level,rest)=level_for(sigma,11,0);
             let scale=(1u32<<level) as f32;
             assert!(level>0&&sigma/scale>=1.5&&sigma/(2.0*scale)<1.5,"sigma {sigma}: level {level}");
             assert!(((rest*rest+0.25).sqrt()*scale-sigma).abs()<1e-3,"sigma {sigma}: {rest}");
         }
-        assert_eq!(level_for(37.5,11).0,4);
-        assert_eq!(level_for(500.0,3).0,2,"never past the last level");
+        assert_eq!(level_for(37.5,11,0).0,4);
+        assert_eq!(level_for(500.0,3,0).0,2,"never past the last level");
+    }
+
+    /// A monitor wider than the renderer's texture limit (a spanned 11520-pixel display) is never read back whole: a
+    /// light blur starts at the first level that fits, with what blur is left to do there.
+    #[test]fn the_read_level_fits_the_texture_limit(){
+        assert_eq!(lowest_level((1920,1080),8192),0);
+        assert_eq!(lowest_level((11520,2160),8192),1);
+        assert_eq!(lowest_level((40000,2160),8192),3);
+        assert_eq!(level_for(1.0,14,1),(1,0.0),"too little blur for that level: none is added");
+        let (level,rest)=level_for(4.0,14,1);assert_eq!(level,1);assert!((rest-(4.0f32-0.25).sqrt()).abs()<1e-5);
+        assert_eq!(level_for(40.0,14,1).0,4,"a heavy blur picks its own level as before");
+    }
+
+    /// The reference: three box blurs each way, one pixel and channel at a time with clamped edges (the first version).
+    fn reference_blur(rgba:&mut [u8],w:usize,h:usize,sigma:f32){
+        for size in box_sizes(sigma){
+            let r=(size-1) as isize/2;
+            for horizontal in [true,false]{
+                let src=rgba.to_vec();
+                for y in 0..h{for x in 0..w{for c in 0..3{
+                    let mut sum=0u32;
+                    for k in -r..=r{
+                        let (sx,sy)=if horizontal{((x as isize+k).clamp(0,w as isize-1) as usize,y)}else{(x,(y as isize+k).clamp(0,h as isize-1) as usize)};
+                        sum+=src[(sy*w+sx)*4+c] as u32;
+                    }
+                    let div=(2*r+1) as u32;rgba[(y*w+x)*4+c]=((sum+div/2)/div) as u8;
+                }rgba[(y*w+x)*4+3]=255;}}
+            }
+        }
+    }
+
+    /// The sliding sums give exactly the reference result, single-threaded and split over threads (a 600 × 500 image).
+    #[test]fn the_fast_blur_matches_the_reference_exactly(){
+        for (w,h,sigma) in [(37usize,23usize,2.2f32),(5,3,6.0),(600,500,3.1)]{
+            let src=image(w,h,|x,y|[(x*7+y*3) as u8,(x*x+y*11) as u8,((x^y)*5) as u8]);
+            let (mut fast,mut slow,mut scratch)=(src.clone(),src.clone(),Vec::new());
+            blur(&mut fast,w,h,sigma,&mut scratch);reference_blur(&mut slow,w,h,sigma);
+            assert!(fast==slow,"{w}x{h} sigma {sigma}");
+        }
     }
 
     fn image(w:usize,h:usize,f:impl Fn(usize,usize)->[u8;3])->Vec<u8>{
@@ -406,12 +506,13 @@ mod worker{
 
     #[test]fn the_blur_keeps_flat_colour_and_spreads_a_point_like_a_gaussian(){
         let (w,h)=(41,9);
+        let mut scratch=Vec::new();
         let mut flat=image(w,h,|_,_|[30,140,220]);let before=flat.clone();
-        blur(&mut flat,w,h,4.0);assert_eq!(flat,before);
+        blur(&mut flat,w,h,4.0,&mut scratch);assert_eq!(flat,before);
         // A bright column: its spread across x matches sigma, sums are kept, and it stays centred.
         let sigma=3.0;
         let mut line=image(w,h,|x,_|if x==20{[255,255,255]}else{[0,0,0]});
-        blur(&mut line,w,h,sigma);
+        blur(&mut line,w,h,sigma,&mut scratch);
         let row:Vec<f32>=(0..w).map(|x|line[(4*w+x)*4] as f32).collect();
         let total:f32=row.iter().sum();
         assert!((total-255.0).abs()<12.0,"{total}");

@@ -19,14 +19,22 @@ impl Look{
     pub fn key(self)->&'static str{match self{Look::Modern=>"modern",Look::Legacy=>"legacy"}}
 }
 
-fn read(dir:&Path)->Map<String,Value>{
-    std::fs::read(dir.join("preferences.json")).ok().and_then(|b|serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v|if let Value::Object(map)=v{Some(map)}else{None}).unwrap_or_default()
+fn read(dir:&Path)->Map<String,Value>{stored(dir).unwrap_or_default()}
+
+/// The saved keys: empty when there is no file (or it is not a JSON object), `None` when the file could not be read
+/// (a write then would drop the keys it holds).
+fn stored(dir:&Path)->Option<Map<String,Value>>{
+    match std::fs::read(dir.join("preferences.json")){
+        Ok(bytes)=>Some(serde_json::from_slice::<Value>(&bytes).ok().and_then(|v|if let Value::Object(map)=v{Some(map)}else{None}).unwrap_or_default()),
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Some(Map::new()),
+        Err(_)=>None,
+    }
 }
 
-/// Sets (or, with `None`, removes) one key and keeps every other; returns whether it will survive a restart.
+/// Sets (or, with `None`, removes) one key and keeps every other; returns whether it will survive a restart. Nothing is
+/// written while the file cannot be read.
 fn write(dir:&Path,key:&str,value:Option<Value>)->bool{
-    let mut map=read(dir);
+    let Some(mut map)=stored(dir) else{return false};
     match value{Some(value)=>{map.insert(key.into(),value);},None=>{map.remove(key);}}
     serde_json::to_vec(&Value::Object(map)).ok().is_some_and(|bytes|crate::paths::write_atomic(&dir.join("preferences.json"),&bytes).is_ok())
 }

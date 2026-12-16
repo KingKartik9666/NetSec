@@ -304,9 +304,13 @@ pub fn segmented<T:PartialEq+Copy>(ui:&mut Ui,t:&Theme,id:&str,value:&mut T,opti
 /// The slider thumb's radius; the track runs between the thumb's centres at either end.
 pub const THUMB:f32=11.0;
 
-/// A continuous glass slider (Settings › Appearance › Glass): any value from 0 to 1, like a volume control, with no
-/// stops. Press or drag anywhere on the track; arrows step 1 %, Shift+arrows and Page Up/Down 10 %, Home and End go
-/// to the ends. `marks` name points under the track (position 0..1, text). The response is marked changed whenever
+/// A whole percent from 0 to 1 (never -0, never NaN: a NaN keeps `current`).
+pub fn whole_percent(v:f32,current:f32)->f32{if v.is_finite(){((v*100.0).round()/100.0).clamp(0.0,1.0)+0.0}else{current}}
+
+/// A continuous glass slider (Settings › Appearance › Glass): any whole percent from 0 to 100, like a volume control,
+/// with no stops. Press or drag anywhere on the track; arrows step 1 %, Shift+arrows and Page Up/Down 10 %, Home and
+/// End go to the ends. The value is always the whole percent the label shows, so what reads 0 % or 100 % is exactly
+/// Clear or Matte. `marks` name points under the track (position 0..1, text). The response is marked changed whenever
 /// the value moves; `drag_stopped()` marks the end of a drag.
 pub fn glass_slider(ui:&mut Ui,t:&Theme,id:&str,label:&str,value:&mut f32,marks:&[(f32,&str)])->Response{
     let enabled=ui.is_enabled();
@@ -317,11 +321,11 @@ pub fn glass_slider(ui:&mut Ui,t:&Theme,id:&str,label:&str,value:&mut f32,marks:
     let track=Rect::from_center_size(hit.center(),Vec2::new(width-2.0*THUMB,8.0));
     let mut response=ui.interact(hit,ui.scope_id().with(id),Sense::click_and_drag());
     let before=*value;
+    let percent=|v:f32,current:f32|whole_percent(v,current);
     if let Some(pos)=response.interact_pointer_pos(){
-        *value=((pos.x-track.left())/track.width()).clamp(0.0,1.0);
+        *value=percent((pos.x-track.left())/track.width(),*value);
     }
     if response.drag_started()||response.clicked(){response.request_focus();}
-    let percent=|v:f32|((v*100.0).round()/100.0).clamp(0.0,1.0);
     if response.has_focus(){
         ui.memory_mut(|m|m.set_focus_lock_filter(response.id,egui::EventFilter{horizontal_arrows:true,vertical_arrows:true,..Default::default()}));
         let (delta,home,end)=ui.input(|i|{
@@ -331,7 +335,7 @@ pub fn glass_slider(ui:&mut Ui,t:&Theme,id:&str,label:&str,value:&mut f32,marks:
             ((up-down)*step+(i.num_presses(egui::Key::PageUp) as f32-i.num_presses(egui::Key::PageDown) as f32)*0.10,
                 i.key_pressed(egui::Key::Home),i.key_pressed(egui::Key::End))
         });
-        if delta!=0.0{*value=percent(*value+delta);}
+        if delta!=0.0{*value=percent(*value+delta,*value);}
         if home{*value=0.0;}
         if end{*value=1.0;}
     }
@@ -342,8 +346,8 @@ pub fn glass_slider(ui:&mut Ui,t:&Theme,id:&str,label:&str,value:&mut f32,marks:
             let set=i.accesskit_action_requests(response.id,Action::SetValue).filter_map(|r|match r.data{Some(ActionData::NumericValue(v))=>Some(v),_=>None}).last();
             (set,i.num_accesskit_action_requests(response.id,Action::Increment) as f32-i.num_accesskit_action_requests(response.id,Action::Decrement) as f32)
         });
-        if let Some(v)=requested{*value=(v as f32/100.0).clamp(0.0,1.0);}
-        if steps!=0.0{*value=percent(*value+0.01*steps);}
+        if let Some(v)=requested{*value=percent(v as f32/100.0,*value);}
+        if steps!=0.0{*value=percent(*value+0.01*steps,*value);}
         ui.ctx().accesskit_node_builder(response.id,|node|{
             node.set_min_numeric_value(0.0);node.set_max_numeric_value(100.0);node.set_numeric_value_step(1.0);
             for action in [Action::SetValue,Action::Increment,Action::Decrement]{node.add_action(action);}
@@ -361,7 +365,8 @@ pub fn glass_slider(ui:&mut Ui,t:&Theme,id:&str,label:&str,value:&mut f32,marks:
     let x=track.left()+track.width()**value;
     // The empty track keeps a visible edge (WCAG 1.4.11 asks 3:1 of control boundaries; the thumb carries that here).
     painter.add(glass::pill(track,fade(t.p.tint),Stroke::new(1.0,fade(t.p.rule_strong.gamma_multiply(0.55)))));
-    let fill=Rect::from_min_max(Pos2::new(track.left()-THUMB*0.5,track.top()),Pos2::new(x.max(track.left()),track.bottom()));
+    // The fill starts with the track's own rounded end (at least a circle there, which the thumb covers at 0 %).
+    let fill=Rect::from_min_max(track.left_top(),Pos2::new(x.max(track.left()+track.height()),track.bottom()));
     painter.add(glass::pill(fill,fade(t.p.accent.gamma_multiply(0.85)),Stroke::NONE));
     for (at,text) in marks{
         let mx=track.left()+track.width()*at.clamp(0.0,1.0);
@@ -688,20 +693,32 @@ pub fn percent(share:f64)->String{format!("{:.1}%",share*100.0)}
         assert_eq!(press(&mut h,egui::Key::ArrowUp,true),1.0);
     }
 
-    /// Like a volume control: a press lands exactly where it is, with no stops, and a drag follows the pointer.
+    /// Like a volume control: a press lands where it is (to the whole percent the label shows), with no stops, and a
+    /// drag follows the pointer.
     #[test]fn the_glass_slider_follows_the_pointer_without_stops(){
         let mut h=slider(0.6);
         let rect=h.get_by_label("Glass").rect();
         let at=|v:f32|Pos2::new(rect.left()+THUMB+v*(rect.width()-2.0*THUMB),rect.center().y);
         let button=|pos:Pos2,pressed:bool|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
         h.event(egui::Event::PointerMoved(at(0.237)));h.event(button(at(0.237),true));h.run();
-        assert!(near(*h.state(),0.237),"{}",h.state());
+        assert_eq!(*h.state(),0.24,"{}",h.state());
         for v in [0.3,0.45,0.873]{h.event(egui::Event::PointerMoved(at(v)));h.run();}
-        assert!(near(*h.state(),0.873),"{}",h.state());
+        assert_eq!(*h.state(),0.87,"{}",h.state());
+        // Just short of the end reads 100 % and is exactly Matte (no capture left running behind a "100 %").
+        h.event(egui::Event::PointerMoved(at(0.997)));h.run();
+        assert_eq!(*h.state(),1.0);
         h.event(egui::Event::PointerMoved(Pos2::new(rect.right()+80.0,rect.center().y)));h.run();
         assert_eq!(*h.state(),1.0,"past the end clamps");
         h.event(button(Pos2::new(rect.right()+80.0,rect.center().y),false));h.run();
         assert_eq!(*h.state(),1.0);
+    }
+
+    /// Whole percents never come out as "-0 %" or NaN (a screen reader can send any number).
+    #[test]fn whole_percents_are_clean(){
+        assert!(whole_percent(-0.003,0.5).is_sign_positive()&&whole_percent(-0.003,0.5)==0.0);
+        assert_eq!(whole_percent(f32::NAN,0.42),0.42);
+        assert_eq!(whole_percent(f32::INFINITY,0.42),0.42);
+        assert_eq!((whole_percent(0.004,0.0),whole_percent(0.996,0.0),whole_percent(7.0,0.0)),(0.0,1.0,1.0));
     }
 
     /// Screen readers hear the percentage and can set it or step it.
