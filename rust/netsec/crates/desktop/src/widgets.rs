@@ -279,11 +279,21 @@ pub fn text_link(ui:&mut Ui,t:&Theme,text:&str,glyph:char,height:f32,enabled:boo
 const RING_GAP:f32=3.0;
 
 /// Keyboard focus: a 2-px ring 3 points outside the control, concentric with it (its radius plus the gap). It shows
-/// at once and never animates (tabbing is repeated many times a day).
+/// at once (tabbing is repeated many times a day) and fades out over `FOCUS_OUT` as focus moves on.
 pub fn focus_ring(ui:&Ui,t:&Theme,response:&Response,rect:Rect,radius:f32){
-    if response.has_focus(){
-        ui.painter().rect_stroke(rect.expand(RING_GAP),radius::cr(radius+RING_GAP),Stroke::new(2.0,t.p.accent),egui::StrokeKind::Outside);
+    let a=focus_alpha(ui.ctx(),t,response);
+    if a>0.0{
+        ui.painter().rect_stroke(rect.expand(RING_GAP),radius::cr(radius+RING_GAP),Stroke::new(2.0,t.p.accent.gamma_multiply(a)),egui::StrokeKind::Outside);
     }
+}
+
+/// How much of a control's keyboard focus ring shows: 1 at once while focused, then fading out over `FOCUS_OUT`.
+/// Controls never focused (or long since faded) store nothing and cost one lookup.
+pub fn focus_alpha(ctx:&egui::Context,t:&Theme,response:&Response)->f32{
+    let id=response.id.with("focus-ring");
+    let focused=response.has_focus();
+    if !focused&&ctx.data(|d|d.get_temp::<f32>(id)).is_none_or(|a|a<=0.0){return 0.0;}
+    motion::approach(ctx,id,if focused{1.0}else{0.0},if focused{0.0}else{t.tween(motion::tokens::FOCUS_OUT)})
 }
 
 /// An inline message; errors explain what happened and what to do. The box shape, a 1-px border and `space::BLOCK`
@@ -323,7 +333,9 @@ pub fn page_header(ui:&mut Ui,t:&Theme,eyebrow:&str,title:&str,lead:&str){
             // The lead sits on the right, at most 370 wide, bottom-aligned with the title and flush with the rule's
             // right end (the same edge the panels below end on).
             let column=Rect::from_min_max(Pos2::new(top.x+width-LEAD,top.y),Pos2::new(top.x+width,left.bottom()));
-            ui.new_child(egui::UiBuilder::new().max_rect(column).layout(Layout::bottom_up(Align::Max))).label(lead_text());
+            // The block is placed at the right; its lines stay left-aligned (a label takes the layout's cross alignment
+            // for its rows unless told otherwise).
+            ui.new_child(egui::UiBuilder::new().max_rect(column).layout(Layout::bottom_up(Align::Max))).add(egui::Label::new(lead_text()).halign(Align::Min));
         }else if !lead.is_empty(){ui.add_space(8.0);ui.label(lead_text());}
         ui.add_space(26.0);
     });
@@ -497,7 +509,8 @@ pub fn glass_slider(ui:&mut Ui,t:&Theme,id:&str,label:&str,value:&mut f32,marks:
         painter.text(Pos2::new(ax,hit.bottom()+6.0),align,*text,FontId::new(12.0,theme::medium()),fade(t.p.muted));
         if *at>0.0&&*at<1.0{painter.vline(mx,track.bottom()+3.0..=track.bottom()+7.0,Stroke::new(1.0,fade(t.p.rule_strong)));}
     }
-    let lift=motion::approach(ui.ctx(),response.id.with("lift"),if response.dragged()||response.hovered(){1.0}else{0.0},t.tween(0.2));
+    // The thumb grows a point under the pointer; without movement it keeps its size (the cursor still changes).
+    let lift=if t.moves(){motion::approach(ui.ctx(),response.id.with("lift"),if response.dragged()||response.hovered(){1.0}else{0.0},t.tween(tokens::HOVER))}else{0.0};
     let thumb=Rect::from_center_size(Pos2::new(x,track.center().y),Vec2::splat(2.0*(THUMB+lift)));
     painter.add(glass::pill(thumb,fade(t.p.popup),Stroke::new(1.5,fade(t.p.accent))));
     if enabled{lens_rims(&painter,t,thumb);}
@@ -548,8 +561,10 @@ pub fn chip(ui:&mut Ui,t:&Theme,label:&str,selected:bool,enabled:bool)->Response
     if ui.is_rect_visible(rect){
         let (hover,_)=press_state(ui,t,&response,enabled);
         let on=motion::approach(ui.ctx(),response.id.with("on"),if selected{1.0}else{0.0},t.tween(tokens::SELECT));
-        // The tick pops (a slight overshoot); without movement it only fades.
-        let tick=motion::approach(ui.ctx(),response.id.with("tick"),if selected{1.0}else{0.0},t.tween(0.3));
+        // The tick pops in (a slight overshoot and a small turn); it leaves by fading in place, faster, and without
+        // movement it only fades either way.
+        let tick=motion::approach(ui.ctx(),response.id.with("tick"),if selected{1.0}else{0.0},t.tween(if selected{0.3}else{tokens::HOVER}));
+        let popping=selected&&t.moves();
         let r=rect.translate(Vec2::new(0.0,if t.moves(){-2.0*hover}else{0.0}));
         let pill_r=radius::pill(r.height());
         let mut painter=ui.painter().clone();
@@ -569,13 +584,13 @@ pub fn chip(ui:&mut Ui,t:&Theme,label:&str,selected:bool,enabled:bool)->Response
         if on>0.0{
             painter.circle_filled(mark,13.0,t.p.accent.gamma_multiply(0.18*on));
             painter.add(motion::gradient_rect(Rect::from_center_size(mark,Vec2::splat(18.0)),9.0,135.0,&[(0.0,Color32::from_rgb(0x70,0x76,0xdd).gamma_multiply(on)),(1.0,t.p.accent_strong.gamma_multiply(on))]));
-            let k=if t.moves(){motion::pop(tick)}else{1.0};
+            let k=if popping{motion::pop(tick)}else{1.0};
             if k>0.0&&tick>0.0{
-                let s=10.0*k;let rot=if t.moves(){(-20.0f32*(1.0-tick)).to_radians()}else{0.0};
+                let s=10.0*k;let rot=if popping{(-20.0f32*(1.0-tick)).to_radians()}else{0.0};
                 let pts:Vec<Pos2>=[(14.0,52.0),(0.0,66.0),(38.0,100.0),(100.0,26.0),(86.0,12.0),(37.0,72.0)].iter().map(|(x,y)|{
                     let v=Vec2::new((x/100.0-0.5)*s,(y/100.0-0.56)*s);mark+Vec2::new(v.x*rot.cos()-v.y*rot.sin(),v.x*rot.sin()+v.y*rot.cos())
                 }).collect();
-                painter.add(tick_shape(pts,Color32::WHITE.gamma_multiply(if t.moves(){1.0}else{tick})));
+                painter.add(tick_shape(pts,Color32::WHITE.gamma_multiply(if popping{1.0}else{tick})));
             }
         }
         // Disabled is the opacity alone (the label keeps its ink, as every disabled control does).
@@ -634,7 +649,7 @@ fn json_details_exact(ui:&mut Ui,t:&Theme,id:egui::Id,title:&str,value:&Value){
             else{vec![Pos2::new(x,cy-4.0),Pos2::new(x+6.5,cy),Pos2::new(x,cy+4.0)]};
         ui.painter().add(Shape::convex_polygon(marker,t.p.ink,Stroke::NONE));
         ui.painter().galley(Pos2::new(rect.left()+MARKER,rect.top()),label,t.p.ink);
-        focus_ring(ui,t,&response,rect,0.0);
+        focus_ring(ui,t,&response,rect,radius::CONTROL);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if open{
@@ -678,7 +693,7 @@ pub fn orbit(painter:&egui::Painter,center:Pos2,radius:f32,time:f64,t:&Theme){
         let points:Vec<Pos2>=(0..=96).map(|k|{let a=k as f32/96.0*std::f32::consts::TAU;rotate(center,rx*a.cos(),ry*a.sin(),tilt)}).collect();
         painter.add(Shape::Path(PathShape::line(points,Stroke::new(1.2,color.gamma_multiply(0.45)))));
         let speed=[0.42,-0.31,0.24][i];
-        let a=(if t.motion{time*speed}else{0.6*i as f64}) as f32*std::f32::consts::TAU+i as f32;
+        let a=(if t.moves(){time*speed}else{0.6*i as f64}) as f32*std::f32::consts::TAU+i as f32;
         let dot=rotate(center,rx*a.cos(),ry*a.sin(),tilt);
         painter.circle_filled(dot,4.0,*color);
         painter.circle_filled(dot,9.0,color.gamma_multiply(0.18));

@@ -16,6 +16,7 @@ mod paths;
 mod platform;
 mod prefs;
 mod screens;
+mod spread;
 mod theme;
 mod usage;
 mod widgets;

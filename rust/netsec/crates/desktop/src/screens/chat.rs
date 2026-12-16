@@ -443,7 +443,7 @@ impl Conversation{
                 job.wrap.max_width=wrap;ui.fonts_mut(|f|f.layout_job(job))
             };
             let composer=egui::TextEdit::multiline(&mut self.question).id(id).desired_rows(3).desired_width(f32::INFINITY)
-                .char_limit(rules::MAX_QUESTION).margin(Margin::symmetric((space::CONTROL_X-1.0) as i8,(space::M-1.0) as i8)).min_size(Vec2::new(0.0,76.0)).layouter(&mut layouter)
+                .char_limit(rules::MAX_QUESTION).margin(Margin::symmetric(space::CONTROL_X as i8,space::M as i8)).min_size(Vec2::new(0.0,76.0)).layouter(&mut layouter)
                 // egui 0.38 paints hints in the style's `weak_text_color` (the palette's placeholder), whatever colour the
                 // text carries.
                 .hint_text(RichText::new("What does this XAI show? Why did this feature push the result?").size(MESSAGE))
@@ -565,12 +565,14 @@ fn heading_line(context:Option<&Value>,loading:bool)->String{
 }
 
 /// A focused field (select, textarea): its border turns accent@.70 and a 4-px accent@.22 ring surrounds it. Both take
-/// the field's own radius: epaint grows an outside stroke's radius by its width, so the ring stays concentric.
+/// the field's own radius: epaint grows an outside stroke's radius by its width, so the ring stays concentric. Focus
+/// shows at once and fades out over `FOCUS_OUT`, as every other ring does.
 pub(super) fn field_focus(ui:&Ui,t:&Theme,response:&egui::Response,radius:f32){
-    if !response.has_focus(){return;}
+    let f=widgets::focus_alpha(ui.ctx(),t,response);
+    if f<=0.0{return;}
     let painter=ui.painter();
-    painter.rect_stroke(response.rect,radius::cr(radius),Stroke::new(1.0,t.p.accent.gamma_multiply(0.7)),StrokeKind::Inside);
-    painter.rect_stroke(response.rect,radius::cr(radius),Stroke::new(4.0,t.p.accent.gamma_multiply(0.22)),StrokeKind::Outside);
+    painter.rect_stroke(response.rect,radius::cr(radius),Stroke::new(1.0,t.p.accent.gamma_multiply(0.7*f)),StrokeKind::Inside);
+    painter.rect_stroke(response.rect,radius::cr(radius),Stroke::new(4.0,t.p.accent.gamma_multiply(0.22*f)),StrokeKind::Outside);
 }
 
 /// One run of answer text: a verified sentence, or a reply's whole text when it has no sentences. Template sentences
@@ -615,7 +617,8 @@ fn paragraph(ui:&mut Ui,t:&Theme,spans:&[Span],reveal:Option<(&Reveal,&[usize])>
                 if !text.is_empty(){push(&mut jobs,&text,color,None);}
                 for (offset,c) in span.text.chars().enumerate().skip(settled).take(count-settled){
                     let k=motion::ease_soft(reveal.alpha(index,offset,now));
-                    push(&mut jobs,c.encode_utf8(&mut [0;4]),t.p.accent.lerp_to_gamma(color,k).gamma_multiply(k),if t.motion{level(k)}else{None});
+                    // The blur is offset copies (a diffusion): power saver and reduced motion get the plain fade.
+                    push(&mut jobs,c.encode_utf8(&mut [0;4]),t.p.accent.lerp_to_gamma(color,k).gamma_multiply(k),if t.moves(){level(k)}else{None});
                 }
             }
         }
@@ -643,10 +646,12 @@ fn paragraph(ui:&mut Ui,t:&Theme,spans:&[Span],reveal:Option<(&Reveal,&[usize])>
     if let Some(label)=hovered{response.on_hover_text(label);}
 }
 
-/// The person's question (`.chat-message.user`): a bubble at the right, at most 88 % of the width; padding 12×16,
-/// radii 16/16/4/16, soft fill and a hairline; the "YOU" role, then the question 6 points below it.
+/// The person's question (`.chat-message.user`): a bubble at the right, at most 88 % of the width; `space::BLOCK`
+/// from its outer edge (border included) to the text on every side, box corners with a control-sized tail at the
+/// bottom right, soft fill and a hairline; the "YOU" role, then the question 6 points below it.
 fn user_message(ui:&mut Ui,t:&Theme,text:&str){
-    const PAD:Vec2=Vec2::new(16.0,12.0);
+    // Inside the 1-px border, as `widgets::notice` counts it.
+    const PAD:Vec2=Vec2::splat(space::BLOCK-1.0);
     let width=ui.available_width();
     let wrap=(width*0.88-2.0*PAD.x-2.0).max(120.0);
     let galley=ui.painter().layout_job(message_job(text,t.p.ink,wrap));
@@ -697,8 +702,10 @@ fn wait_notice(ui:&mut Ui,t:&Theme,text:&str,now:f64){
             let phase=((now-0.18*k as f64).rem_euclid(1.4)/1.4) as f32;
             motion::ease_soft(if phase<0.4{phase/0.4}else{1.0-(phase-0.4)/0.6})
         }else{1.0};
-        let center=Pos2::new(rect.left()+PAD.x+2.5+k as f32*9.0,y-3.0*level);
-        ui.painter().circle_filled(center,2.5*(0.8+0.2*level),t.p.accent.gamma_multiply(0.25+0.75*level));
+        // Power saver keeps the pulse but not the rise and scale (nothing moves).
+        let lift=if t.moves(){level}else{1.0};
+        let center=Pos2::new(rect.left()+PAD.x+2.5+k as f32*9.0,y-3.0*lift);
+        ui.painter().circle_filled(center,2.5*(0.8+0.2*lift),t.p.accent.gamma_multiply(0.25+0.75*level));
     }
     ui.painter().galley(Pos2::new(rect.left()+PAD.x+dots+10.0,y-label.size().y*0.5),label,t.p.muted);
     response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Status,true,text));

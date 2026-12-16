@@ -56,7 +56,8 @@ pub fn show(ui:&mut Ui,state:&mut State,cx:&mut Cx){
             });
             ui.add_space(27.0);
             let headline_size=(screen.width()*0.08).clamp(60.0,128.0);
-            let progress=if t.motion{((now-started)/RACK) as f32}else{1.0};
+            // The rack focus is offset copies (a diffusion): power saver and reduced motion get the plain fade.
+            let progress=if t.moves(){((now-started)/RACK) as f32}else{1.0};
             hero_headline(ui,&t,headline_size,progress);
             if progress<1.0{ui.ctx().request_repaint();}
         });

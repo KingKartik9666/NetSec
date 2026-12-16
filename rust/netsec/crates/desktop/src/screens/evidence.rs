@@ -161,7 +161,9 @@ pub(super) fn details(ui:&mut Ui,t:&Theme,id:&str,title:&str,body:impl FnOnce(&m
     painter.galley(Pos2::new(row.left()+13.0,row.top()),galley,t.p.ink);
     widgets::focus_ring(ui,t,&response,hit.shrink2(Vec2::new(0.0,4.0)),radius::CONTROL);
     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){state.toggle(ui);}
-    state.show_body_unindented(ui,|ui|body(ui));
+    // egui glides the body's height over its global animation time whatever the motion settings; without movement the
+    // body simply appears and goes.
+    if t.moves(){state.show_body_unindented(ui,|ui|body(ui));}else{state.store(ui.ctx());if state.is_open(){body(ui);}}
 }
 
 /// The glass select: a field at the control height and radius, the text 16 in, 13 px; tint fill and the strong
@@ -197,7 +199,8 @@ pub(super) fn select<T:Clone+PartialEq>(ui:&mut Ui,t:&Theme,id:&str,enabled:bool
         painter.galley(Pos2::new(rect.left()+space::CONTROL_X,rect.center().y-galley.size().y*0.5-1.0),galley,t.p.ink);
         // The caret: a filled triangle 9 wide, pointing down; it turns half a revolution while the picker is open.
         let c=Pos2::new(rect.right()-19.0,rect.center().y);
-        let angle=std::f32::consts::PI*motion::ease_ui(turn);
+        // `turn` is already an ease-out tween in both directions; easing it again would make the return start slowly.
+        let angle=std::f32::consts::PI*turn;
         let (s,k)=angle.sin_cos();
         let caret:Vec<Pos2>=[(-4.5,-3.0),(4.5,-3.0),(0.0,3.5)].iter().map(|(x,y)|c+Vec2::new(x*k-y*s,x*s+y*k)).collect();
         painter.add(Shape::convex_polygon(caret,t.p.muted,Stroke::NONE));
@@ -233,9 +236,6 @@ pub(super) fn select<T:Clone+PartialEq>(ui:&mut Ui,t:&Theme,id:&str,enabled:bool
         ctx.accesskit_node_builder(popup_id,|node|node.set_role(egui::accesskit::Role::ListBox));
         ctx.data_mut(|d|d.remove::<(f64,Vec<egui::epaint::ClippedShape>)>(exit_key));
         let layer=inner.response.layer_id;
-        // This frame as drawn, before the pop-in scale: if the picker closes, it leaves from here.
-        let shapes=motion::snapshot(&ctx,layer);
-        ctx.data_mut(|d|d.insert_temp(last_key,shapes));
         // Pop in from the field's edge (the picker may open above the field when there is no room below).
         let x=motion::spring_to(&ctx,pop_key,0.0,1.0,tokens::POPOVER_IN,!t.moves());
         if x<1.0{
@@ -244,6 +244,9 @@ pub(super) fn select<T:Clone+PartialEq>(ui:&mut Ui,t:&Theme,id:&str,enabled:bool
             let scale=tokens::POP_FROM+(1.0-tokens::POP_FROM)*x;
             ctx.transform_layer_shapes_after_rounding(layer,TSTransform::new(origin.to_vec2()*(1.0-scale),scale));
         }
+        // This frame exactly as shown, pop-in scale included: if the picker closes, it leaves from here.
+        let shapes=motion::snapshot(&ctx,layer);
+        ctx.data_mut(|d|d.insert_temp(last_key,shapes));
     }else{
         ctx.data_mut(|d|d.remove::<motion::Spring>(pop_key));
         // Closed this frame: leave in place, fading (and diffusing unless motion is reduced).
@@ -257,7 +260,7 @@ pub(super) fn select<T:Clone+PartialEq>(ui:&mut Ui,t:&Theme,id:&str,enabled:bool
             if p>=1.0{ctx.data_mut(|d|d.remove::<(f64,Vec<egui::epaint::ClippedShape>)>(exit_key));}
             else{
                 let e=motion::ease_ui(p);
-                motion::replay(&ctx,exit_layer,&last,if t.motion{tokens::POPOVER_DIFFUSE*e}else{0.0},1.0-e);
+                motion::replay(&ctx,exit_layer,&last,if t.moves(){tokens::POPOVER_DIFFUSE*e}else{0.0},1.0-e);
                 ctx.request_repaint();
             }
         }

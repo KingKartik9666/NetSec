@@ -62,20 +62,23 @@ impl Palette{
         wc_min:hex(0x2a8d84),wc_max:hex(0x5a5fd6),wc_close_a:hex(0xe0566f),wc_close_b:hex(0x9d2f63),
         orb_iris:rgba(0x5c66f0,0.30),orb_teal:rgba(0x3cbeaf,0.22),orb_violet:rgba(0xaa78f0,0.22),dot:rgba(0x181c2c,0.17),dot_hot:rgba(0x4c54d4,0.80),
         field:rgba(0xffffff,0.36),popup:rgba(0xf9fafd,0.97)};
-    pub const DARK:Palette=Palette{bg:hex(0x0a0c11),surface:hex(0x11141b),raised:hex(0x171b24),line:rgba(0xffffff,0.08),
-        ink:hex(0xe8eaf1),muted:hex(0x9da3b4),quiet:hex(0x8b91a3),placeholder:hex(0x9da3b4),rest:0.74,accent:hex(0x9ea5ff),on_accent:hex(0x0a0c11),accent_soft:hex(0x1d2140),
+    /// Legacy dark keeps its design (aurora, dot field, iris accent, text), on the same titanium grey-black as Modern
+    /// dark in place of the old blue-black (owner, 16 Dec: "just change blue to same black"): page, surfaces, glass,
+    /// lens, popups and rules.
+    pub const DARK:Palette=Palette{bg:hex(0x131416),surface:hex(0x1c1d1f),raised:hex(0x232427),line:rgba(0xffffff,0.08),
+        ink:hex(0xe8eaf1),muted:hex(0x9da3b4),quiet:hex(0x9298aa),placeholder:hex(0x9da3b4),rest:0.74,accent:hex(0x9ea5ff),on_accent:hex(0x131416),accent_soft:hex(0x1d2140),
         teal:hex(0x5fd3c6),violet:hex(0xb49bff),positive:hex(0x73b68c),negative:hex(0xf08067),warning:hex(0xf0b45e),warning_bg:hex(0x27160a),danger_bg:hex(0x2c1713),
-        glass:rgba(0x1c202c,0.42),glass_strong:rgba(0x181c27,0.58),glass_solid:rgba(0x141720,0.94),panel:rgba(0x141824,0.44),sheen:rgba(0xffffff,0.075),sheen_end:0.40,
+        glass:rgba(0x242528,0.42),glass_strong:rgba(0x1f2023,0.58),glass_solid:rgba(0x1b1c1f,0.94),panel:rgba(0x1d1e21,0.44),sheen:rgba(0xffffff,0.075),sheen_end:0.40,
         tint:rgba(0xffffff,0.035),tint_hover:rgba(0xffffff,0.07),
         rim:rgba(0xffffff,0.12),rim_low:rgba(0x000000,0.45),glass_line:rgba(0xffffff,0.075),line_strong:rgba(0xffffff,0.13),
         shadow:rgba(0x000000,0.80),shadow_near:rgba(0x000000,0.40),soft:rgba(0xffffff,0.045),hover_tint:rgba(0xffffff,0.06),
-        lens:rgba(0xb5c9f7,0.11),lens_moving:rgba(0xb5c9f7,0.14),lens_rim:rgba(0xffffff,0.36),
-        seg_checked:rgba(0xb5bbff,0.29),chip_on:rgba(0x777dde,0.13),chip_hover:rgba(0x8287e1,0.20),nav_busy:rgba(0x151822,0.78),
-        accent_strong:hex(0x4c54d4),rule:hex(0x2f3239),rule_strong:hex(0x71757c),
+        lens:rgba(0xd4d6d9,0.11),lens_moving:rgba(0xd4d6d9,0.14),lens_rim:rgba(0xffffff,0.36),
+        seg_checked:rgba(0xb5bbff,0.29),chip_on:rgba(0x777dde,0.13),chip_hover:rgba(0x8287e1,0.20),nav_busy:rgba(0x1b1c1f,0.78),
+        accent_strong:hex(0x4c54d4),rule:hex(0x333436),rule_strong:hex(0x76777a),
         err_line:hex(0xdeb796),err_fill:hex(0x261708),err_ink:hex(0xd6926f),
         wc_min:hex(0x6fd6ca),wc_max:hex(0xa3a9ff),wc_close_a:hex(0xff7d93),wc_close_b:hex(0xc84a8a),
         orb_iris:rgba(0x5c66f0,0.24),orb_teal:rgba(0x28aaa0,0.13),orb_violet:rgba(0x965ae6,0.16),dot:rgba(0xc8cee8,0.11),dot_hot:rgba(0x9ea5ff,0.90),
-        field:rgba(0xffffff,0.035),popup:rgba(0x141720,0.97)};
+        field:rgba(0xffffff,0.035),popup:rgba(0x1b1c1f,0.97)};
     /// The Modern look (see-through window): the page is a tint over the desktop behind the window, which may be anything
     /// from pure white to pure black. Text colours are strengthened until every one keeps the 4.5:1 rule over the worst
     /// case (white behind the dark theme, black behind the light one; `contrast_ok_over_any_desktop`). The aurora is
@@ -89,8 +92,9 @@ impl Palette{
         positive:hex(0x1f4630),negative:hex(0x672b1f),warning:hex(0x55370a),
         orb_iris:rgba(0x5c66f0,0.18),orb_teal:rgba(0x3cbeaf,0.13),orb_violet:rgba(0xaa78f0,0.13),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
         ..Palette::LIGHT};
-    /// Modern dark is titanium grey-black (owner, 16 Dec) instead of Legacy's blue-black: neutral page, surfaces, glass
-    /// and popups, and a faint silver sheen in place of the iris and violet aurora. The iris accent stays.
+    /// Modern dark is titanium grey-black (owner, 16 Dec): neutral page, surfaces, glass and popups (Legacy dark now shares
+    /// them; they are repeated here so a later Legacy edit cannot change Modern), and a faint silver sheen in place of the
+    /// iris and violet aurora. The iris accent stays.
     pub const MODERN_DARK:Palette=Palette{bg:hex(0x131416),surface:hex(0x1c1d1f),raised:hex(0x232427),
         ink:hex(0xebecee),muted:hex(0xc3c5c9),quiet:hex(0xc2c4c8),placeholder:hex(0xc3c5c9),accent:hex(0xbdc1ff),on_accent:hex(0x131416),
         positive:hex(0x9fd2b2),negative:hex(0xf9b7a8),warning:hex(0xf5c072),
@@ -450,9 +454,9 @@ pub fn contrast(a:Color32,b:Color32)->f32{
         assert_eq!(t(false,false).tween(0.35),0.15);assert_eq!(t(false,false).tween(0.1),0.1);assert!(!t(false,false).moves());
         assert!(!t(true,true).moves(),"power saver stops movement");
     }
-    /// Modern's dark theme is titanium grey-black (owner, 16 Dec): its page, surfaces, glass and popups carry no blue
-    /// cast, unlike Legacy's blue-black.
-    #[test]fn modern_dark_is_neutral_titanium(){
+    /// Dark is titanium grey-black in both looks (owner, 16 Dec): Modern's page, surfaces, glass and popups carry no blue
+    /// cast, and Legacy dark shares them.
+    #[test]fn dark_is_neutral_titanium(){
         let p=Palette::MODERN_DARK;
         for (name,c) in [("bg",p.bg),("surface",p.surface),("raised",p.raised),("glass",p.glass),("glass_strong",p.glass_strong),("glass_solid",p.glass_solid),
             ("panel",p.panel),("popup",p.popup),("nav_busy",p.nav_busy),("lens",p.lens),("ink",p.ink),("muted",p.muted),("rule",p.rule),
@@ -461,8 +465,14 @@ pub fn contrast(a:Color32,b:Color32)->f32{
             let [r,g,b,a]=c.to_srgba_unmultiplied();let slack=6+255/a.max(1) as i32;
             assert!(b as i32-r as i32<=slack&&(r as i32-g as i32).abs()<=slack&&(g as i32-b as i32).abs()<=slack,"{name} {c:?} is tinted");
         }
-        let [r,g,b,_]=Palette::DARK.bg.to_srgba_unmultiplied();
-        assert!(b as i32-r as i32>6,"Legacy keeps its blue-black ({r},{g},{b})");
+        // Legacy dark sits on the same titanium black (owner, 16 Dec), keeping its own text, accent and aurora.
+        let (l,m)=(Palette::DARK,Palette::MODERN_DARK);
+        for (name,a,b) in [("bg",l.bg,m.bg),("surface",l.surface,m.surface),("raised",l.raised,m.raised),("glass",l.glass,m.glass),
+            ("glass_strong",l.glass_strong,m.glass_strong),("glass_solid",l.glass_solid,m.glass_solid),("panel",l.panel,m.panel),
+            ("popup",l.popup,m.popup),("nav_busy",l.nav_busy,m.nav_busy),("lens",l.lens,m.lens),("rule",l.rule,m.rule)]{
+            assert_eq!(a,b,"Legacy dark {name} is Modern's titanium");
+        }
+        assert_eq!(l.orb_iris,rgba(0x5c66f0,0.24),"Legacy keeps its aurora");
     }
     /// The look eases: the page's alpha moves monotonically from opaque to the tint.
     #[test]fn page_eases_from_opaque_to_the_tint(){

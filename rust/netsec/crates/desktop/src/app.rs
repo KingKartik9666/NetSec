@@ -22,7 +22,8 @@ enum Exit{None,Asking,Closing}
 use motion::tokens::{PAGE_OUT,PAGE_DELAY,PAGE_IN};
 /// The incoming page's starting scale (a pop, about the visible viewport's centre).
 const PAGE_FROM:f32=0.985;
-/// The theme wave: the new theme spreads in a circle from the theme button over 0.8 s.
+/// The Legacy look's theme wave: the new theme spreads in a circle from the theme button over 0.8 s. (Modern spreads
+/// as a soft gradient instead: see `spread`.)
 const WAVE:f64=0.8;
 /// Boot to workspace (owner, 16 Dec: slower, so loading never looks like a jump). Once the runtime is ready the ring
 /// finishes, holds `ARRIVE_HOLD`, and the boot column fades and diffuses in place over `ARRIVE_OUT`. The workspace then makes
@@ -36,8 +37,8 @@ const ARRIVE_IN:f64=1.2;
 const FADE_IN:f64=0.2;
 const FADE_OUT:f64=0.16;
 const WAVE_FADE:f64=0.2;
-/// In the Modern look a theme change crossfades over this long: the circular wave would show the new page through
-/// the old frame, which is itself see-through.
+/// Battery saver in the Modern look, and a see-through Legacy frame (a look change still easing): the theme change
+/// crossfades over this long.
 const MODERN_THEME_FADE:f64=0.25;
 /// The boot column's diffusion as it leaves, in points.
 const ARRIVE_DIFFUSE:f32=6.0;
@@ -60,7 +61,10 @@ fn wave_swallows(event:&egui::Event,below:f32)->bool{
     matches!(event,egui::Event::PointerButton{pos,pressed:true,..} if pos.y>=below)
 }
 struct PendingTheme{preference:prefs::Theme,origin:Pos2,shot:ShotSlot,asked:f64}
-struct Wave{texture:egui::TextureHandle,origin:Pos2,started:f64}
+struct Wave{old:OldFrame,origin:Pos2,started:f64}
+/// The frame before the theme change: a texture under Legacy's circle, or on the GPU for Modern's spread.
+enum OldFrame{Texture(egui::TextureHandle),Spread(crate::spread::Old)}
+impl Wave{fn spreads(&self)->bool{matches!(self.old,OldFrame::Spread(_))}}
 struct PendingPage{go:Go,shot:Option<ShotSlot>,asked:f64}
 /// The frozen outgoing page: the screenshot region below the header (`crop`), as a blur pyramid (full resolution
 /// first, each with the texture coordinate where the region ends). It never moves.
@@ -83,6 +87,8 @@ pub struct NetSecApp{
     nav:chrome::Nav,scroll_y:f32,wheel:motion::WheelGlide,wheel_to:Option<f32>,header_bottom:f32,backdrop:backdrop::Backdrop,
     pending_page:Option<PendingPage>,outgoing:Option<Outgoing>,entered:f64,to_top:bool,
     pending_theme:Option<PendingTheme>,wave:Option<Wave>,restyle:bool,
+    /// Whether Modern's theme spread has its GPU pipelines (the wgpu renderer is up).
+    spread:bool,
     /// When the exit dialog began to leave (it fades and diffuses out before it is gone).
     exit_leaving:Option<f64>,
     /// The boot ring's shown progress (eased toward the real value), when the boot column began to leave, whether the
@@ -113,6 +119,7 @@ impl NetSecApp{
         ctx.options_mut(|o|o.input_options.line_scroll_speed=100.0*lines as f32/3.0);
         let data=crate::paths::data_dir();let preference=prefs::load(&data);let look=prefs::load_look(&data);let glass=prefs::load_glass(&data);
         let composited=cc.wgpu_render_state.as_ref().is_some_and(|s|s.adapter.get_info().backend==eframe::wgpu::Backend::Dx12);
+        let spread=cc.wgpu_render_state.as_ref().is_some_and(|s|{crate::spread::install(s);true});
         let build=platform::windows_build();
         let blocker=look_blocker(build,composited);
         let modern=look==prefs::Look::Modern&&blocker.is_none();
@@ -126,7 +133,7 @@ impl NetSecApp{
             exit:Exit::None,allow_close:Arc::new(AtomicBool::new(false)),power_saver:platform::on_battery(),power_checked:Instant::now(),
             motion:platform::animations_enabled(),started:Instant::now(),
             nav:Default::default(),scroll_y:0.0,wheel:Default::default(),wheel_to:None,header_bottom:chrome::TITLE_BAR+chrome::HEADER,backdrop:Default::default(),
-            pending_page:None,outgoing:None,entered:f64::NEG_INFINITY,to_top:false,pending_theme:None,wave:None,restyle:false,exit_leaving:None,
+            pending_page:None,outgoing:None,entered:f64::NEG_INFINITY,to_top:false,pending_theme:None,wave:None,restyle:false,spread,exit_leaving:None,
             ring:0.0,outro:None,arrived:false,first_entry:false,
             look,composited,build,blocker,blocker_checked:0.0,clear:if modern{1.0}else{0.0},clear_last:None,styled_modern:modern,
             glass,behind:Default::default(),window:platform::window_id(cc),drawn_behind:false,covered:false,glass_changed:None,
@@ -156,7 +163,7 @@ impl NetSecApp{
     }
 
     /// Starts the wave once the captured frame arrives (or switches plainly if it never does).
-    fn advance_theme(&mut self,ctx:&egui::Context){
+    fn advance_theme(&mut self,ctx:&egui::Context,render:Option<&eframe::egui_wgpu::RenderState>){
         let Some(pending)=&self.pending_theme else{return};
         let now=ctx.input(|i|i.time);
         let image=pending.shot.lock().expect("theme shot").take();
@@ -164,28 +171,46 @@ impl NetSecApp{
             let pending=self.pending_theme.take().expect("pending theme");
             // See-through: the frame holds the old theme's tint over the desktop, and the new page paints its own tint
             // under the crossfade; take the old tint out so the two do not stack into a darker frame.
-            let old=self.theme(ctx);
-            let mut image=Arc::unwrap_or_clone(image);
-            if old.see_through(){motion::remove_tint(&mut image,old.page());}
-            let texture=ctx.load_texture("netsec-theme-wave",image,egui::TextureOptions::LINEAR);
+            // Modern mixes the frames exactly on the GPU, tint and all, so its frame goes up untouched.
+            let spread=if self.styled_modern&&self.spread{render.and_then(|r|crate::spread::upload(r,&image))}else{None};
+            let old=match spread{Some(old)=>OldFrame::Spread(old),None=>{
+                let old=self.theme(ctx);
+                let mut image=Arc::unwrap_or_clone(image);
+                if old.see_through(){motion::remove_tint(&mut image,old.page());}
+                OldFrame::Texture(ctx.load_texture("netsec-theme-wave",image,egui::TextureOptions::LINEAR))
+            }};
             self.apply_theme(ctx,pending.preference);
-            self.wave=Some(Wave{texture,origin:pending.origin,started:now});
+            self.wave=Some(Wave{old,origin:pending.origin,started:now});
         }else if now-pending.asked>0.5{
             let preference=pending.preference;self.pending_theme=None;self.apply_theme(ctx,preference);
         }else{ctx.request_repaint();}
     }
 
-    /// The theme wave: inside the growing circle the new theme is live; outside, the frozen old frame; an iridescent
-    /// ring rides the edge. Reduced motion: a 200 ms crossfade; the Modern look: a 250 ms one.
+    /// The theme wave. Legacy: inside the growing circle the new theme is live; outside, the frozen old frame; an
+    /// iridescent ring rides the edge. Modern: the new theme spreads from the button to the borders as a wide soft
+    /// gradient while the old one diffuses away (`spread`). Reduced motion: a 200 ms crossfade; battery saver (and a
+    /// see-through Legacy frame): a 250 ms one.
     fn paint_wave(&mut self,ctx:&egui::Context,t:&Theme){
         let Some(wave)=&self.wave else{return};
         let now=ctx.input(|i|i.time);
         let screen=ctx.content_rect();
+        if let OldFrame::Spread(old)=&wave.old{
+            let ppp=ctx.pixels_per_point();
+            // A resize mid-change: the old frame no longer lines up, so the new theme simply stays.
+            let fits=old.size().iter().zip([screen.width(),screen.height()]).all(|(&px,pt)|((pt*ppp).round()-px as f32).abs()<=1.0);
+            let length=if t.moves(){crate::spread::SPREAD}else if t.motion{MODERN_THEME_FADE}else{WAVE_FADE};
+            let p=((now-wave.started)/length) as f32;
+            if p>=1.0||!fits{self.wave=None;return;}
+            let frame=if t.moves(){crate::spread::Frame::spreading(screen,wave.origin,p,crate::spread::SIGMA)}else{crate::spread::Frame::fading(motion::ease_ui(p))};
+            ctx.layer_painter(LayerId::new(Order::Debug,egui::Id::unique("netsec-theme-spread"))).add(crate::spread::shape(screen,old,ppp,frame));
+            ctx.request_repaint();return;
+        }
+        let OldFrame::Texture(texture)=&wave.old else{return};
         let painter=ctx.layer_painter(LayerId::new(Order::Foreground,egui::Id::unique("netsec-theme-wave")));
         if !t.moves()||t.see_through(){
             let p=((now-wave.started)/if t.motion{MODERN_THEME_FADE}else{WAVE_FADE}) as f32;
             if p>=1.0{self.wave=None;return;}
-            let mut mesh=egui::Mesh::with_texture(wave.texture.id());
+            let mut mesh=egui::Mesh::with_texture(texture.id());
             mesh.add_rect_with_uv(screen,egui::Rect::from_min_max(Pos2::ZERO,Pos2::new(1.0,1.0)),Color32::WHITE.gamma_multiply(1.0-motion::ease_ui(p)));
             painter.add(egui::Shape::mesh(mesh));ctx.request_repaint();return;
         }
@@ -194,7 +219,7 @@ impl NetSecApp{
         let o=wave.origin;
         let reach=((o.x-screen.left()).max(screen.right()-o.x)).hypot((o.y-screen.top()).max(screen.bottom()-o.y));
         let radius=motion::wave(p)*(reach+48.0).ceil();
-        painter.add(motion::texture_outside_circle(&wave.texture,screen,o,radius));
+        painter.add(motion::texture_outside_circle(texture,screen,o,radius));
         painter.add(motion::wave_ring(o,radius,p));
         ctx.request_repaint();
     }
@@ -221,9 +246,13 @@ impl NetSecApp{
         let ready=pending.shot.is_none()||image.is_some()||now-pending.asked>0.3;
         if !ready{ctx.request_repaint();return;}
         let go=pending.go;self.pending_page=None;
+        // Modern's theme spread stops here: its capture holds the change as far as it got, and the old frame must not
+        // ghost over the next page.
+        if self.wave.as_ref().is_some_and(Wave::spreads){self.wave=None;}
         if let Some(image)=image{
             let screen=ctx.content_rect();
-            let t=self.theme(ctx);let fade=!t.motion;
+            // Diffusion (and its blur pyramid) is movement-class work: reduced motion and power saver get the plain fade.
+            let t=self.theme(ctx);let fade=!t.moves();
             // See-through: the frame already holds the page tint, which the new page paints again under it.
             let image=if t.see_through(){let mut owned=Arc::unwrap_or_clone(image);motion::remove_tint(&mut owned,t.page());Arc::new(owned)}else{image};
             let region=egui::Rect::from_min_max(Pos2::new(screen.left(),self.header_bottom),screen.max);
@@ -295,7 +324,7 @@ impl NetSecApp{
             Some(began)=>now>=began+ARRIVE_HOLD+ARRIVE_OUT,
         };
         if !go{ctx.request_repaint();return false;}
-        self.arrived=true;self.first_entry=t.motion;
+        self.arrived=true;self.first_entry=true;
         self.entered=now;motion::new_visit(ctx);
         screens::home::arrive(&mut self.home,now+if t.motion{ARRIVE_DELAY}else{0.0});
         true
@@ -420,7 +449,7 @@ impl eframe::App for NetSecApp{
             // The scripted performance run owns the pointer and the wheel.
             if let Some(perf)=&mut self.perf{perf.input(raw_input);}
         }
-        if self.wave.is_some()&&{let t=self.theme(ctx);t.moves()&&!t.see_through()}{
+        if self.wave.as_ref().is_some_and(|w|{let t=self.theme(ctx);t.moves()&&(w.spreads()||!t.see_through())}){
             let below=ctx.content_rect().top()+chrome::TITLE_BAR;
             raw_input.events.retain(|e|!wave_swallows(e,below));
         }
@@ -435,7 +464,7 @@ impl eframe::App for NetSecApp{
         }
         self.handle_close(&ctx);
         self.save_glass_when_settled(&ctx);
-        self.advance_theme(&ctx);
+        self.advance_theme(&ctx,frame.wgpu_render_state());
         self.advance_page(&ctx);
         self.update_look(&ctx);
         if std::mem::take(&mut self.restyle){platform::style_window(frame,ctx.theme()==egui::Theme::Dark);}
@@ -512,8 +541,7 @@ impl NetSecApp{
             crate::devshots::PerfCommand::Go(page)=>self.navigate(ctx,Go::to(page),&t),
             crate::devshots::PerfCommand::Theme=>{
                 let screen=ctx.content_rect();
-                let side=theme::space::page_side(screen.width());
-                let origin=Pos2::new(screen.right()-side-19.0,screen.top()+chrome::TITLE_BAR+chrome::HEADER/2.0-self.scroll_y.clamp(0.0,chrome::TUCK));
+                let origin=Pos2::new(chrome::theme_button_x(screen),screen.top()+chrome::TITLE_BAR+chrome::HEADER/2.0-self.scroll_y.clamp(0.0,chrome::TUCK));
                 let next=if t.dark{prefs::Theme::Light}else{prefs::Theme::Dark};
                 self.request_theme(ctx,next,origin,&t);
             }
@@ -561,8 +589,7 @@ impl NetSecApp{
                         crate::devshots::Motion::Theme=>{
                             // The theme button's centre (header right edge, inside the side margin).
                             let screen=ctx.content_rect();
-                            let side=theme::space::page_side(screen.width());
-                            let origin=Pos2::new(screen.right()-side-19.0,screen.top()+chrome::TITLE_BAR+chrome::HEADER/2.0);
+                            let origin=Pos2::new(chrome::theme_button_x(screen),screen.top()+chrome::TITLE_BAR+chrome::HEADER/2.0);
                             self.request_theme(ctx,prefs::Theme::Dark,origin,&t);
                         }
                     }
@@ -594,6 +621,9 @@ impl NetSecApp{
         let first=self.first_entry&&t.motion;
         let (delay,length)=if first{(ARRIVE_DELAY,ARRIVE_IN)}else{(PAGE_DELAY,PAGE_IN)};
         if first&&since>=(delay+length) as f32{self.first_entry=false;}
+        // Reduced motion: the first arrival is the plain fade, header included; later page changes leave the header be.
+        let first_fade=self.first_entry&&!t.motion;
+        if first_fade&&since>=FADE_IN as f32{self.first_entry=false;}
         let moves=t.moves();
         let (opacity,offset,scale)=if !t.motion{(motion::ease_ui(since/FADE_IN as f32),Vec2::ZERO,1.0)}else{
             let q=((since-delay as f32)/length as f32).clamp(0.0,1.0);
@@ -606,7 +636,7 @@ impl NetSecApp{
             }
         };
         // The header fades in with the first entrance; afterwards it stays put while pages change under it.
-        let header_opacity=if first||(!t.motion&&self.arrived&&since<FADE_IN as f32){opacity}else{1.0};
+        let header_opacity=if first||first_fade{opacity}else{1.0};
         if since<(delay+length) as f32{ctx.request_repaint();}
         let mut help=false;
         let screen=ctx.content_rect();
@@ -751,7 +781,8 @@ impl NetSecApp{
                         ui.label(theme::small(format!("Tip: {tip}"),t));
                     }
                     });
-                    if leave>0.0{motion::diffuse_since(&ctx,layer,first_shape,ARRIVE_DIFFUSE*leave,1.0-leave);}
+                    // Diffusion is offset copies: power saver and reduced motion get the plain fade (one copy).
+                    if leave>0.0{motion::diffuse_since(&ctx,layer,first_shape,if t.moves(){ARRIVE_DIFFUSE*leave}else{0.0},1.0-leave);}
                     let used=ui.cursor().top()-start;
                     ui.data_mut(|d|d.insert_temp(height_id,used));
                 });
@@ -769,22 +800,28 @@ impl NetSecApp{
             _=>{}
         }
         // Animate the orbit at the display's own rate: a fixed 16 ms ran it at 60 fps on a 144 Hz screen, a visible
-        // judder next to the 144-fps workspace. Battery saver keeps the 16 ms. Otherwise repaint only on progress events.
-        if t.motion&&failed.is_none(){if t.saver{ctx.request_repaint_after(Duration::from_millis(16));}else{ctx.request_repaint();}}
+        // judder next to the 144-fps workspace. Power saver stops the orbit and only repaints while the ring is still
+        // easing toward its value (or the column is leaving); otherwise repaints come from progress events.
+        if t.motion&&failed.is_none(){
+            if t.moves(){ctx.request_repaint();}
+            else if self.outro.is_some()||(!pack_mode&&(self.ring-boot::progress(&view.steps)).abs()>1e-3){ctx.request_repaint_after(Duration::from_millis(16));}
+        }
     }
 
     /// The exit dialog. It pops in from the centre (scale .96 to 1 and fade, on a critically damped 0.25 s spring, with
     /// its backdrop fading in alongside) and, on "Keep working", Escape or a backdrop click, fades and diffuses out in
     /// place over 0.18 s with the backdrop fading with it, instead of vanishing in one frame. Reduced motion: fades only.
     fn exit_dialog(&mut self,ctx:&egui::Context,t:&Theme){
-        use motion::tokens::{MODAL_IN,MODAL_OUT,MODAL_DIFFUSE,POP_FROM};
+        use motion::tokens::{MODAL_IN,MODAL_DIFFUSE,POP_FROM};
+        // Reduced motion shows it at once, so it leaves in the short focus fade rather than the full exit.
+        let modal_out=if t.motion{motion::tokens::MODAL_OUT}else{motion::tokens::FOCUS_OUT};
         let id=egui::Id::unique("netsec-exit-dialog");
         let now=ctx.input(|i|i.time);
         let closing=self.exit==Exit::Closing;let downloading=self.downloading();
         if self.exit!=Exit::None{
             if let Some(at)=self.exit_leaving.take(){
                 // Asked again while leaving: it pops back from where it is.
-                let shown=1.0-motion::ease_ui((((now-at)/MODAL_OUT as f64) as f32).min(1.0));
+                let shown=1.0-motion::ease_ui((((now-at)/modal_out as f64) as f32).min(1.0));
                 ctx.data_mut(|d|d.insert_temp(id.with("pop"),motion::Spring::new(shown)));
             }
         }
@@ -792,7 +829,7 @@ impl NetSecApp{
         // x: 0 hidden, 1 shown.
         let x=match leaving{
             Some(at)=>{
-                let p=((now-at)/MODAL_OUT as f64) as f32;
+                let p=((now-at)/modal_out as f64) as f32;
                 if p>=1.0{self.exit_leaving=None;ctx.data_mut(|d|d.remove::<motion::Spring>(id.with("pop")));return;}
                 ctx.request_repaint();
                 1.0-motion::ease_ui(p)
@@ -827,8 +864,8 @@ impl NetSecApp{
                 });
             }).response.rect;
             if leaving.is_some(){
-                // Exit: in place (no scale), fading and diffusing (reduced motion: fading only).
-                motion::diffuse_since(ctx,layer,start,if t.motion{MODAL_DIFFUSE*(1.0-x)}else{0.0},x);
+                // Exit: in place (no scale), fading and diffusing (reduced motion or power saver: fading only).
+                motion::diffuse_since(ctx,layer,start,if t.moves(){MODAL_DIFFUSE*(1.0-x)}else{0.0},x);
             }else if t.moves(){
                 // Enter: a pop from the centre (the dialog is not anchored to a control).
                 motion::scale_since(ctx,layer,start,card.center(),POP_FROM+(1.0-POP_FROM)*x);

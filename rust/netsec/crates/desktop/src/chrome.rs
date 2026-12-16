@@ -33,25 +33,29 @@ pub fn title_bar(ui:&mut Ui,t:&Theme){
     // Flush with the window's right edge: the close pill then sits XS inside the window corner and shares its centre.
     const BUTTON_W:f32=44.0;const BUTTON_GAP:f32=2.0;
     let buttons_left=rect.right()-3.0*BUTTON_W-2.0*BUTTON_GAP;
-    let drag=ui.interact(Rect::from_min_max(rect.min,Pos2::new(buttons_left,rect.bottom())),Id::unique("netsec-title-drag"),Sense::click_and_drag());
+    // Clicks and drags only: the drag region is not a keyboard stop (Enter there would do nothing).
+    let drag=ui.interact(Rect::from_min_max(rect.min,Pos2::new(buttons_left,rect.bottom())),Id::unique("netsec-title-drag"),Sense::CLICK|Sense::DRAG);
     if drag.double_clicked(){ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));}
     else if drag.drag_started_by(egui::PointerButton::Primary){ctx.send_viewport_cmd(ViewportCommand::StartDrag);}
     let controls=[(0,"Minimize window",t.p.wc_min),(1,if maximized{"Restore window"}else{"Maximize window"},t.p.wc_max),(2,"Close NetSec",t.p.wc_close_a)];
     for (i,(kind,tip,hue)) in controls.into_iter().enumerate(){
         let r=Rect::from_min_size(Pos2::new(buttons_left+(BUTTON_W+BUTTON_GAP)*i as f32,rect.top()),Vec2::new(BUTTON_W,rect.height()-1.0));
-        let response=ui.interact(r,Id::unique(("netsec-window-button",kind)),Sense::click());
+        // The close button reaches the window's right edge, where the resize band starts: it hands that strip to
+        // resizing (cursor and press agree) unless the window is maximized and cannot be resized.
+        let hit=if kind==2&&!maximized{r.with_max_x(r.max.x-EDGE)}else{r};
+        let response=ui.interact(hit,Id::unique(("netsec-window-button",kind)),Sense::click());
         response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,tip));
-        // Web timings (all ease-out): the pill fades in over .3 s and grows over .5 s, the glyph moves over .6 s, the
-        // colours change over .35 s; a press shrinks the pill in .12 s. Each is its own retargetable tween, which already
-        // follows the curve.
+        // Hover answers within the hover token: the pill and its colours fade in, the pill grows and the glyph moves a
+        // little more slowly (GROW); a press shrinks the pill. Each is its own retargetable ease-out. Reduced motion and
+        // power saver keep the fades only, and do not run the movement tweens at all.
         let over=if response.hovered(){1.0}else{0.0};let down=response.is_pointer_button_down_on();
-        let hover=motion::approach(&ctx,response.id.with("hover"),over,t.tween(0.3));
-        let grow=motion::approach(&ctx,response.id.with("grow"),over,t.tween(0.5));
-        let tint=motion::approach(&ctx,response.id.with("tint"),over,t.tween(0.35));
-        let e=motion::approach(&ctx,response.id.with("glyph"),over,t.tween(0.6));
-        let press=motion::approach(&ctx,response.id.with("press"),if down{1.0}else{0.0},t.tween(if down{motion::tokens::PRESS}else{motion::tokens::RELEASE}));
-        // Reduced motion: the pill and glyph fade in place (no growth, press scale or glyph travel).
-        let (grow,press,e)=if t.moves(){(grow,press,e)}else{(1.0,0.0,0.0)};
+        let hover=motion::approach(&ctx,response.id.with("hover"),over,t.tween(motion::tokens::HOVER));
+        let tint=motion::approach(&ctx,response.id.with("tint"),over,t.tween(motion::tokens::HOVER));
+        let (grow,press,e)=if t.moves(){(
+            motion::approach(&ctx,response.id.with("grow"),over,motion::tokens::GROW),
+            motion::approach(&ctx,response.id.with("press"),if down{1.0}else{0.0},if down{motion::tokens::PRESS}else{motion::tokens::RELEASE}),
+            motion::approach(&ctx,response.id.with("glyph"),over,motion::tokens::GROW),
+        )}else{(1.0,0.0,0.0)};
         let mut bg=t.p.bg.blend(t.p.glass_strong);
         if hover>0.0{
             // XS inside the button on every side; at the window corner that makes it concentric with the window.
@@ -67,6 +71,7 @@ pub fn title_bar(ui:&mut Ui,t:&Theme){
             }
             painter.add(glass::rims(pill,corner,Color32::from_white_alpha((90.0*hover) as u8),Color32::TRANSPARENT));
         }
+        crate::widgets::focus_ring(ui,t,&response,r.shrink(space::XS),radius::nested(radius::WINDOW,space::XS));
         let ink=if kind==2{motion::mix(t.p.ink.gamma_multiply(0.7),Color32::WHITE,tint)}else{motion::mix(t.p.ink.gamma_multiply(0.7),hue,tint)};
         let glyph=Rect::from_center_size(r.center(),Vec2::splat(17.0));
         match kind{
@@ -192,7 +197,7 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
     let mut out=HeaderOutput::default();
     let screen=ctx.content_rect();
     let tuck=scroll.clamp(0.0,TUCK);
-    let band=motion::approach(ctx,Id::unique("netsec-header-band"),if scroll>12.0{1.0}else{0.0},t.tween(0.6));
+    let band=motion::approach(ctx,Id::unique("netsec-header-band"),if scroll>12.0{1.0}else{0.0},t.tween(motion::tokens::BAND));
     let rect=Rect::from_min_size(Pos2::new(screen.left(),top-tuck),Vec2::new(screen.width(),HEADER));
     out.bottom=rect.bottom();
     egui::Area::new(Id::unique("netsec-header")).order(Order::Middle).fixed_pos(Pos2::new(screen.left(),top)).sense(Sense::hover()).show(ctx,|ui|{
@@ -206,8 +211,8 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             painter.hline(visible.x_range(),visible.bottom()-0.5,Stroke::new(1.0,t.p.glass_line.gamma_multiply(band)));
             if band>0.5{glass::register(ctx,visible,false);}
         }
-        let side=space::page_side(screen.width());
-        let content=rect.shrink2(Vec2::new(side,0.0));
+        let (left,right)=content_span(screen);
+        let content=Rect::from_x_y_ranges(left..=right,rect.y_range());
         let mid=content.center().y;
         // Wordmark (click: Home).
         let galley=painter.layout_job(wordmark(t,37.0));
@@ -215,6 +220,7 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
         let response=ui.interact(brand,Id::unique("netsec-brand"),Sense::click());
         response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Link,true,"NetSec home"));
         painter.galley(brand.min,galley,t.p.ink);
+        crate::widgets::focus_ring(ui,t,&response,brand,radius::CONTROL);
         if response.on_hover_text("Home").on_hover_cursor(CursorIcon::PointingHand).clicked(){out.go=Some(Go::to(Page::Home));}
         // Navigation tray.
         let items:Vec<(Page,f32)>=NAV_ORDER.iter().map(|p|(*p,painter.layout_no_wrap(p.label().into(),FontId::new(12.0,theme::semibold()),t.p.ink).size().x+26.0)).collect();
@@ -232,7 +238,7 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             // The selected tab's lens can be pressed and dragged to another tab, as in the web build.
             let sense=if *p==page{Sense::click_and_drag()}else{Sense::click()};
             let response=ui.interact(*r,Id::unique(("netsec-nav",*p as u8)),sense);
-            let hover=motion::approach(ctx,response.id.with("hover"),if response.hovered()&&*p!=page{1.0}else{0.0},t.tween(0.35));
+            let hover=motion::approach(ctx,response.id.with("hover"),if response.hovered()&&*p!=page{1.0}else{0.0},t.tween(motion::tokens::HOVER));
             if hover>0.0{painter.add(glass::pill(*r,t.p.hover_tint.gamma_multiply(hover),Stroke::NONE));}
             responses.push((*p,*r,response,hover));
         }
@@ -268,22 +274,25 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             let ink=if current{t.p.ink}else{motion::mix(t.p.ink.gamma_multiply(t.p.rest),t.p.ink,hover)};
             let galley=painter.layout_no_wrap(p.label().into(),FontId::new(12.0,family),ink);
             painter.galley(r.center()-galley.size()*0.5,galley,ink);
-            if response.has_focus(){painter.rect_stroke(r.expand(3.0),radius::cr(radius::pill(r.height()+6.0)),Stroke::new(2.0,t.p.accent),egui::StrokeKind::Outside);}
+            let ring=crate::widgets::focus_alpha(ctx,t,&response);
+            if ring>0.0{painter.rect_stroke(r.expand(3.0),radius::cr(radius::pill(r.height()+6.0)),Stroke::new(2.0,t.p.accent.gamma_multiply(ring)),egui::StrokeKind::Outside);}
             let cursor=if !current{CursorIcon::PointingHand}else if nav.drag.is_some(){CursorIcon::Grabbing}else{CursorIcon::Grab};
             if response.on_hover_cursor(cursor).clicked()&&!current{out.go=Some(Go::to(p));}
         }
         if let Some(r)=lens{crate::widgets::lens_rims(&painter,t,r);}
         // Right: theme button, then the "Local / CPU" status.
-        let button=Rect::from_center_size(Pos2::new(content.right()-19.0,mid),Vec2::splat(38.0));
+        let button=Rect::from_center_size(Pos2::new(theme_button_x(screen),mid),Vec2::splat(38.0));
         let response=ui.interact(button,Id::unique("netsec-theme-toggle"),Sense::click());
         let label=if t.dark{"Switch to the light theme"}else{"Switch to the dark theme"};
         response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,label));
-        let hover=motion::approach(ctx,response.id.with("hover"),if response.hovered()||response.has_focus(){1.0}else{0.0},t.tween(0.45));
+        let hover=motion::approach(ctx,response.id.with("hover"),if response.hovered()||response.has_focus(){1.0}else{0.0},t.tween(motion::tokens::HOVER));
         let down=response.is_pointer_button_down_on();
         let press=motion::approach(ctx,response.id.with("press"),if down{1.0}else{0.0},t.tween(if down{motion::tokens::PRESS}else{motion::tokens::RELEASE}));
         let grow=if t.moves(){0.06*hover-0.08*press}else{0.0};
         let r=Rect::from_center_size(button.center(),button.size()*(1.0+grow));
         painter.add(glass::shapes(r,r.width()*0.5,t,Depth::Control,None));
+        // Without movement the button still answers: hover and press tint it in place.
+        if !t.moves(){let lit=hover.max(press);if lit>0.0{painter.circle_filled(r.center(),r.width()*0.5-1.0,t.p.hover_tint.gamma_multiply(lit));}}
         glass::register(ctx,r,false);
         // The icon morphs over .8 s (rays over .5 s); reduced motion switches it at once.
         let moon=icon_moon(t.dark);let now=ctx.input(|i|i.time);
@@ -291,7 +300,8 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
         if t.moves(){icon.retarget(moon,now);if icon.moving(now){ctx.request_repaint();}}else{*icon=IconTween::at_rest(moon);}
         let turn=if t.moves(){(-12.0f32*hover).to_radians()}else{0.0};
         theme_icon(&painter,r.center(),20.0,icon.moon(now),icon.rays(now),turn,t.p.ink);
-        if response.has_focus(){painter.circle_stroke(r.center(),r.width()*0.5+3.0,Stroke::new(2.0,t.p.accent));}
+        let ring=crate::widgets::focus_alpha(ctx,t,&response);
+        if ring>0.0{painter.circle_stroke(r.center(),r.width()*0.5+3.0,Stroke::new(2.0,t.p.accent.gamma_multiply(ring)));}
         if response.on_hover_text(label).clicked(){out.toggle_theme=Some(button.center());}
         let mut f=egui::TextFormat::simple(FontId::proportional(10.0),t.p.muted);f.extra_letter_spacing=0.7;
         let mut job=egui::text::LayoutJob::default();job.append("LOCAL / CPU",0.0,f);
@@ -305,6 +315,15 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
     });
     out
 }
+
+/// The header's content edges: the page's side margin, and no wider than the page column (`space::MAX_WIDTH`,
+/// centred), so the wordmark and the theme button line up with the cards below on any window width.
+pub fn content_span(screen:Rect)->(f32,f32){
+    let w=(screen.width()-2.0*space::page_side(screen.width())).min(space::MAX_WIDTH).max(0.0);
+    (screen.center().x-0.5*w,screen.center().x+0.5*w)
+}
+/// The theme button's centre x (where a theme change spreads from).
+pub fn theme_button_x(screen:Rect)->f32{content_span(screen).1-19.0}
 
 /// Where the theme icon settles (0 = sun, 1 = moon). It shows the current theme, as the web button's `data-mode` does:
 /// a sun in the light theme, a moon in the dark one. (The old light-theme screenshots show a moon only because their

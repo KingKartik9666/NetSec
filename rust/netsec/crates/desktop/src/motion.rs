@@ -54,19 +54,27 @@ pub fn spring_points(ctx:&egui::Context,id:Id,from:f32,target:f32,response:f32,s
 
 fn spring_eps(ctx:&egui::Context,id:Id,from:f32,target:f32,response:f32,snap:bool,eps:f32)->f32{
     let dt=ctx.input(|i|i.stable_dt).min(0.05);
-    let mut s=ctx.data(|d|d.get_temp::<Spring>(id)).unwrap_or(Spring::new(from));
-    s.target=target;
-    if snap||response<=0.0{s.snap(target);}
-    else{let (k,c)=critical(response);if s.step_to(dt,k,c,eps){ctx.request_repaint();}}
-    ctx.data_mut(|d|d.insert_temp(id,s));
-    s.value
+    // Stepped in place: `insert_temp` would box a fresh value on every frame. The repaint is asked for outside the
+    // lock (the context's lock is not re-entrant).
+    let (value,moving)=ctx.data_mut(|d|{
+        let s=d.get_temp_mut_or_insert_with(id,||Spring::new(from));
+        s.target=target;
+        if snap||response<=0.0{s.snap(target);(s.value,false)}
+        else{let (k,c)=critical(response);let moving=s.step_to(dt,k,c,eps);(s.value,moving)}
+    });
+    if moving{ctx.request_repaint();}
+    value
 }
 
 /// The motion vocabulary: every duration, curve and spring the interface uses, in one place. Exits are faster than
-/// entrances; nothing a user triggers runs longer than 300 ms (the owner's boot and first-entrance timings excepted).
+/// entrances; nothing a user triggers runs longer than 300 ms. The owner's exceptions: the boot and first-entrance
+/// timings, and a theme change, which is a deliberate slow moment (the Legacy circle wave and theme-icon morph, 0.8 s;
+/// Modern's spreading diffusion).
 pub mod tokens{
     /// Hover in or out; a press; its release; a selection; keyboard focus fading out (it appears at once).
     pub const HOVER:f32=0.15;pub const PRESS:f32=0.10;pub const RELEASE:f32=0.20;pub const SELECT:f32=0.20;pub const FOCUS_OUT:f32=0.12;
+    /// A hover growth or a glyph's small travel (title-bar buttons); the header band frosting in as the page scrolls.
+    pub const GROW:f32=0.20;pub const BAND:f32=0.30;
     /// A popover's pop-in spring response (matches egui's own 0.2 s popup fade) and its fade + diffuse out.
     pub const POPOVER_IN:f32=0.20;pub const POPOVER_OUT:f32=0.15;
     /// The exit dialog: pop-in spring response, and fade + diffuse out.
@@ -75,8 +83,8 @@ pub mod tokens{
     pub const PAGE_OUT:f64=0.22;pub const PAGE_DELAY:f64=0.04;pub const PAGE_IN:f64=0.24;
     /// The outgoing page's diffusion at the end of its fade, in points.
     pub const PAGE_BLUR:f32=10.0;
-    /// Scroll reveal: fade, rise (12 points) and stagger (capped at 4 items).
-    pub const REVEAL_FADE:f32=0.40;pub const REVEAL_RISE:f32=0.50;pub const REVEAL_LIFT:f32=12.0;pub const STAGGER:f32=0.04;
+    /// Scroll reveal: fade, rise (12 points) and stagger (capped at 4 items, so the last starts 0.12 s late).
+    pub const REVEAL_FADE:f32=0.25;pub const REVEAL_RISE:f32=0.30;pub const REVEAL_LIFT:f32=12.0;pub const STAGGER:f32=0.03;
     /// The segmented thumb's glide (spring response).
     pub const THUMB:f32=0.30;
     /// Where a popover and a modal scale in from (never from nothing).
@@ -163,9 +171,13 @@ pub fn remove_tint(image:&mut egui::ColorImage,tint:Color32){
 /// about 2 %); zero seconds snaps. Requests a repaint while moving.
 pub fn approach(ctx:&egui::Context,id:Id,target:f32,seconds:f32)->f32{
     let dt=ctx.input(|i|i.stable_dt).min(0.05);
-    let mut v=ctx.data(|d|d.get_temp::<f32>(id)).unwrap_or(target);
-    if seconds<=0.0{v=target;}else{v+=(target-v)*(1.0-(-(5.5/seconds)*dt).exp());if (target-v).abs()<0.002{v=target;}else{ctx.request_repaint();}}
-    ctx.data_mut(|d|d.insert_temp(id,v));
+    // Stepped in place (no per-frame allocation); the repaint is asked for outside the lock.
+    let (v,moving)=ctx.data_mut(|d|{
+        let v=d.get_temp_mut_or_insert_with(id,||target);
+        if seconds<=0.0{*v=target;}else{*v+=(target-*v)*(1.0-(-(5.5/seconds)*dt).exp());if (target-*v).abs()<0.002{*v=target;}}
+        (*v,*v!=target)
+    });
+    if moving{ctx.request_repaint();}
     v
 }
 
@@ -597,8 +609,8 @@ pub fn new_visit(ctx:&egui::Context){
     ctx.data_mut(|d|d.insert_temp(reveal_key(),RevealBook{entered:now,..Default::default()}));
 }
 
-/// Scroll reveal: content first laid out below 93 % of the viewport waits hidden, then fades in over 0.4 s and rises
-/// 12 points (scale .99 to 1) over 0.5 s once it crosses that line; items triggering together stagger by 40 ms (at
+/// Scroll reveal: content first laid out below 93 % of the viewport waits hidden, then fades in over 0.25 s and rises
+/// 12 points (scale .99 to 1) over 0.3 s once it crosses that line; items triggering together stagger by 30 ms (at
 /// most four steps). It runs on every page scrolled, so it stays short and small. Content in view when the page opens
 /// shows at once. Without `moves` (power saver) it only fades; without `motion` it shows at once.
 pub fn reveal<R>(ui:&mut Ui,motion:bool,moves:bool,add:impl FnOnce(&mut Ui)->R)->R{
@@ -666,15 +678,18 @@ fn fade_shape(shape:&mut Shape,alpha:f32){
 pub fn diffused(shapes:&[egui::epaint::ClippedShape],radius:f32,opacity:f32)->Vec<egui::epaint::ClippedShape>{
     let opacity=opacity.clamp(0.0,1.0);
     if opacity<=0.0{return Vec::new();}
-    let offsets:Vec<Vec2>=if radius<0.25{vec![Vec2::ZERO]}else{std::iter::once(Vec2::ZERO).chain(RING.iter().map(|d|*d*radius)).collect()};
-    let alpha=tap_alpha(opacity,offsets.len());
-    let mut out=Vec::with_capacity(shapes.len()*offsets.len());
-    for offset in &offsets{
+    let mut offsets=[Vec2::ZERO;1+RING.len()];
+    let n=if radius<0.25{1}else{for (o,d) in offsets[1..].iter_mut().zip(RING){*o=d*radius;}offsets.len()};
+    let alpha=tap_alpha(opacity,n);
+    let mut out=Vec::with_capacity(shapes.len()*n);
+    for offset in &offsets[..n]{
+        // The offset rides on the copy's after-tessellation transform (applied before the shape's own): no shape is
+        // rewritten (translating text would deep-copy its galley) and the ring stays sub-pixel smooth as it grows.
+        let shift=TSTransform::from_translation(*offset);
         for clipped in shapes{
             let mut shape=clipped.shape.clone();
-            if *offset!=Vec2::ZERO{shape.translate(*offset);}
             if alpha<1.0{fade_shape(&mut shape,alpha);}
-            out.push(egui::epaint::ClippedShape{clip_rect:clipped.clip_rect.expand(radius),shape,transform_after_tessellation:clipped.transform_after_tessellation});
+            out.push(egui::epaint::ClippedShape{clip_rect:clipped.clip_rect.expand(radius),shape,transform_after_tessellation:clipped.transform_after_tessellation*shift});
         }
     }
     out
@@ -746,16 +761,21 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
         assert_eq!(tap_alpha(1.0,9),1.0);
     }
     /// A diffused exit never moves: the copies sit symmetrically about the original (their mean offset is zero), keep
-    /// its transform, and an exit at zero opacity paints nothing.
+    /// its transform (the ring offset is applied before it, in the shape's own space), leave the shape itself
+    /// untouched, and an exit at zero opacity paints nothing.
     #[test]fn diffused_copies_spread_symmetrically_in_place(){
         let rect=Rect::from_min_size(Pos2::new(10.0,20.0),Vec2::splat(30.0));
         let transform=TSTransform::from_scaling(0.98);
         let original=egui::epaint::ClippedShape{clip_rect:rect,shape:Shape::rect_filled(rect,0.0,Color32::WHITE),transform_after_tessellation:transform};
         let copies=diffused(std::slice::from_ref(&original),3.0,0.6);
         assert_eq!(copies.len(),9);
-        let mean=copies.iter().map(|c|c.shape.visual_bounding_rect().center().to_vec2()).fold(Vec2::ZERO,|a,b|a+b)/9.0;
-        assert!((mean-rect.center().to_vec2()).length()<1e-4,"mean centre {mean:?}");
-        assert!(copies.iter().all(|c|c.transform_after_tessellation==transform&&c.clip_rect==rect.expand(3.0)));
+        let shown=|c:&egui::epaint::ClippedShape|(c.transform_after_tessellation*c.shape.visual_bounding_rect().center()).to_vec2();
+        let mean=copies.iter().map(shown).fold(Vec2::ZERO,|a,b|a+b)/9.0;
+        assert!((mean-(transform*rect.center()).to_vec2()).length()<1e-4,"mean centre {mean:?}");
+        assert!(copies.iter().all(|c|c.transform_after_tessellation.scaling==transform.scaling&&c.clip_rect==rect.expand(3.0)));
+        assert!(copies.iter().all(|c|c.shape.visual_bounding_rect()==rect),"the shapes themselves are not moved");
+        // Eight ring copies, each 3 points out in the shape's space.
+        assert_eq!(copies.iter().filter(|c|(((c.transform_after_tessellation.translation-transform.translation)/0.98).length()-3.0).abs()<1e-4).count(),8);
         assert!(diffused(std::slice::from_ref(&original),3.0,0.0).is_empty());
         assert_eq!(diffused(std::slice::from_ref(&original),0.0,1.0).len(),1);
     }

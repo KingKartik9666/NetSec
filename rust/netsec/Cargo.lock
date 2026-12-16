@@ -2091,6 +2091,7 @@ dependencies = [
  "egui",
  "egui_kittest",
  "image",
+ "naga",
  "netsec-runtime",
  "raw-window-handle",
  "rfd",
