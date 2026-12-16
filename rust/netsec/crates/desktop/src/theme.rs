@@ -75,9 +75,10 @@ impl Palette{
     /// The Modern look (see-through window): the page is a tint over the desktop behind the window, which may be anything
     /// from pure white to pure black. Text colours are strengthened until every one keeps the 4.5:1 rule over the worst
     /// case (white behind the dark theme, black behind the light one; `contrast_ok_over_any_desktop`). The aurora is
-    /// kept at 60 % and the dot field is dropped; the glass keeps its alpha.
-    pub const MODERN_LIGHT:Palette=Palette{muted:hex(0x404451),quiet:hex(0x404450),accent:hex(0x343a92),
-        positive:hex(0x234d34),negative:hex(0x723022),warning:hex(0x5e3d0c),
+    /// kept at 60 % and the dot field is dropped; the glass keeps its alpha. Light's page is a slightly deeper grey than
+    /// Legacy's, and lets a little more through, so the desktop behind is not washed out (owner, 16 Dec).
+    pub const MODERN_LIGHT:Palette=Palette{bg:hex(0xe1e4ea),muted:hex(0x363a46),quiet:hex(0x363a45),accent:hex(0x2e3486),
+        positive:hex(0x1f4630),negative:hex(0x672b1f),warning:hex(0x55370a),
         orb_iris:rgba(0x5c66f0,0.18),orb_teal:rgba(0x3cbeaf,0.13),orb_violet:rgba(0xaa78f0,0.13),dot:Color32::TRANSPARENT,dot_hot:Color32::TRANSPARENT,
         ..Palette::LIGHT};
     /// Modern dark is titanium grey-black (owner, 16 Dec) instead of Legacy's blue-black: neutral page, surfaces, glass
@@ -98,7 +99,7 @@ impl Palette{
 
 /// The Modern page tint's opacity over the desktop (the page colour at this alpha).
 pub const TINT_DARK:f32=0.80;
-pub const TINT_LIGHT:f32=0.78;
+pub const TINT_LIGHT:f32=0.74;
 
 /// The active look, handed to every screen. `motion` is false when Windows asks for reduced motion (no tweens,
 /// reveals or transitions); `saver` is true on battery (ambient motion such as the aurora drift and dot parallax stops,

@@ -74,6 +74,22 @@ pub fn settle_frames(h:&mut Harness<'static,NetSecApp>,time:Duration,frames:u32)
         h.check_accessibility();
         println!("{page}: ok");
     }
+    // The selected tab's lens drags (web LiquidNav): press Home's lens, carry it to CSV analysis, let go there; then a
+    // drag that comes back to its own tab stays put.
+    let drag=|h:&mut Harness<'static,NetSecApp>,from:&str,to:&str|{
+        let a=h.get_by_role_and_label(egui::accesskit::Role::Tab,from).rect().center();
+        let b=h.get_by_role_and_label(egui::accesskit::Role::Tab,to).rect().center();
+        h.event(egui::Event::PointerMoved(a));h.step();
+        h.event(egui::Event::PointerButton{pos:a,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()});h.step();
+        for k in 1..=10{h.event(egui::Event::PointerMoved(a+(b-a)*(k as f32/10.0)));h.step();}
+        h.event(egui::Event::PointerButton{pos:b,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()});
+        settle_frames(h,Duration::from_millis(400),150);
+    };
+    drag(&mut h,"Home","CSV analysis");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::Tab,"CSV analysis").accesskit_node().is_selected(),Some(true),"dragging the lens did not open CSV analysis");
+    drag(&mut h,"CSV analysis","CSV analysis");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::Tab,"CSV analysis").accesskit_node().is_selected(),Some(true),"a drag back to its own tab moved");
+    println!("lens drag: ok");
     // The theme button switches both ways, so a run leaves the saved preference as it found it. (The wave waits for a
     // screenshot, which this harness does not take; the switch falls back to a plain one after half a second.)
     for _ in 0..2{

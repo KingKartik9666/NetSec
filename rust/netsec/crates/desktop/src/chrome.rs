@@ -145,9 +145,15 @@ pub fn resize_edges(ctx:&egui::Context){
     if ctx.input(|i|i.pointer.primary_pressed()){ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));}
 }
 
-/// The navigation lens and theme-icon state.
+/// The navigation lens and theme-icon state; `drag` while the selected tab's lens is dragged, and the speed it was
+/// thrown with until the glide to the new page takes it.
 #[derive(Default)]
-pub struct Nav{glide:Option<Glide>,shown:Option<Page>,icon:Option<IconTween>}
+pub struct Nav{glide:Option<Glide>,shown:Option<Page>,icon:Option<IconTween>,drag:Option<NavDrag>,thrown:f32}
+
+/// A press-and-drag of the selected tab's lens (LiquidNav.tsx): where on the lens it was grabbed, its centre now, the
+/// pointer's recent `(time, x)` samples (for the release speed), and the speed stretch.
+#[derive(Clone,Debug,Default)]
+struct NavDrag{grab:f32,centre:f32,samples:Vec<(f64,f32)>,stretch:f32}
 
 /// The theme icon's morph (web `ThemeToggle`): the shape moves over .8 s EASE_OUT and the rays fade over .5 s `ease`.
 /// A flip mid-way restarts both from where they are, as a CSS transition does.
@@ -217,7 +223,9 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
         }
         let mut responses=Vec::new();
         for (p,r) in &slots{
-            let response=ui.interact(*r,Id::unique(("netsec-nav",*p as u8)),Sense::click());
+            // The selected tab's lens can be pressed and dragged to another tab, as in the web build.
+            let sense=if *p==page{Sense::click_and_drag()}else{Sense::click()};
+            let response=ui.interact(*r,Id::unique(("netsec-nav",*p as u8)),sense);
             let hover=motion::approach(ctx,response.id.with("hover"),if response.hovered()&&*p!=page{1.0}else{0.0},t.tween(0.35));
             if hover>0.0{painter.add(glass::pill(*r,t.p.hover_tint.gamma_multiply(hover),Stroke::NONE));}
             responses.push((*p,*r,response,hover));
@@ -228,14 +236,20 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             let edge=page==NAV_ORDER[0]||page==NAV_ORDER[NAV_ORDER.len()-1];
             let glide=nav.glide.get_or_insert_with(||Glide::settled(target));
             if nav.shown!=Some(page)||glide.target()!=target{
-                *glide=if t.motion&&nav.shown.is_some()&&nav.shown!=Some(page){Glide::new(glide.rect(),target,edge)}else{Glide::settled(target)};
+                let thrown=std::mem::take(&mut nav.thrown);
+                *glide=if t.motion&&nav.shown.is_some()&&nav.shown!=Some(page){Glide::thrown(glide.rect(),target,edge,thrown)}else{Glide::settled(target)};
                 nav.shown=Some(page);
             }
-            if glide.step(dt){ctx.request_repaint();}
+            let rects:Vec<Rect>=slots.iter().map(|(_,r)|*r).collect();
+            let dragged=drag_lens(ctx,t,nav,&responses,page,target,&rects,&mut out);
+            let glide=nav.glide.get_or_insert_with(||Glide::settled(target));
             // On the pixel grid: egui snaps the lens body (a rounded rectangle) there anyway, and its rims and shadows
             // have to land on the same pixels or they slide against it during the glide.
-            let r=motion::snap(glide.rect());
-            crate::widgets::lens_shape(&painter,t,r,glide.moving());
+            let r=match dragged{
+                Some(r)=>motion::snap(r),
+                None=>{if glide.step(dt){ctx.request_repaint();}motion::snap(glide.rect())}
+            };
+            crate::widgets::lens_shape(&painter,t,r,dragged.is_some()||glide.moving());
             lens=Some(r);
         }
         for (p,r,response,hover) in responses{
@@ -248,7 +262,8 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
             let galley=painter.layout_no_wrap(p.label().into(),FontId::new(12.0,family),ink);
             painter.galley(r.center()-galley.size()*0.5,galley,ink);
             if response.has_focus(){painter.rect_stroke(r.expand(3.0),CornerRadius::same(255),Stroke::new(2.0,t.p.accent),egui::StrokeKind::Outside);}
-            if response.on_hover_cursor(if current{CursorIcon::Default}else{CursorIcon::PointingHand}).clicked(){out.go=Some(Go::to(p));}
+            let cursor=if !current{CursorIcon::PointingHand}else if nav.drag.is_some(){CursorIcon::Grabbing}else{CursorIcon::Grab};
+            if response.on_hover_cursor(cursor).clicked()&&!current{out.go=Some(Go::to(p));}
         }
         if let Some(r)=lens{crate::widgets::lens_rims(&painter,t,r);}
         // Right: theme button, then the "Local / CPU" status.
@@ -284,6 +299,48 @@ pub fn header(ctx:&egui::Context,t:&Theme,nav:&mut Nav,page:Page,scroll:f32,top:
 /// Where the theme icon settles (0 = sun, 1 = moon). It shows the current theme, as the web button's `data-mode` does:
 /// a sun in the light theme, a moon in the dark one. (The old light-theme screenshots show a moon only because their
 /// capture switched the theme without the button, leaving its state at dark; after a real click they show the sun.)
+/// Carries a drag of the selected tab's lens (LiquidNav.tsx `down`, `move`, `up`): the lens stays under the pointer at
+/// the point it was grabbed, follows it across the tray (blending tab sizes, rubber-banding past either end,
+/// stretching with speed), and on release is thrown to the tab its momentum points at. Returns the lens while dragged.
+fn drag_lens(ctx:&egui::Context,t:&Theme,nav:&mut Nav,responses:&[(Page,Rect,egui::Response,f32)],page:Page,target:Rect,slots:&[Rect],out:&mut HeaderOutput)->Option<Rect>{
+    let response=&responses.iter().find(|(p,..)|*p==page)?.2;
+    let (now,dt)=ctx.input(|i|(i.time,i.stable_dt.min(0.05)));
+    if response.drag_started_by(egui::PointerButton::Primary){
+        let origin=ctx.input(|i|i.pointer.press_origin()).unwrap_or(target.center());
+        let grab=(origin.x-target.center().x).clamp(-0.5*target.width(),0.5*target.width());
+        nav.drag=Some(NavDrag{grab,centre:target.center().x,samples:Vec::new(),stretch:0.0});
+    }
+    let drag=nav.drag.as_mut()?;
+    if response.drag_stopped()||!response.dragged(){
+        let velocity=motion::drag_speed(&drag.samples,now);
+        let at=motion::lens_follow(slots,drag.centre);
+        let landing=motion::throw_target(slots,drag.centre,velocity);
+        nav.drag=None;
+        let edge=landing==0||landing+1==slots.len();
+        if NAV_ORDER[landing]==page{
+            nav.glide=Some(if t.motion{Glide::thrown(at,target,edge,velocity)}else{Glide::settled(target)});
+        }else{
+            // The glide to the new tab starts where the lens was let go, at the speed it was thrown.
+            nav.glide=Some(Glide::settled(at));nav.thrown=velocity;
+            out.go=Some(Go::to(NAV_ORDER[landing]));
+        }
+        ctx.request_repaint();
+        return None;
+    }
+    if let Some(pointer)=ctx.input(|i|i.pointer.latest_pos()){
+        drag.centre=pointer.x-drag.grab;
+        drag.samples.push((now,pointer.x));
+        while drag.samples.len()>2&&now-drag.samples[0].0>0.1{drag.samples.remove(0);}
+    }
+    // Speed shows as stretch, relaxing like jelly when the pointer slows.
+    let speed=motion::drag_speed(&drag.samples,now).abs();
+    let goal=if t.motion{(speed/5000.0).min(0.16)}else{0.0};
+    drag.stretch+=(goal-drag.stretch)*(1.0-(-12.0*dt).exp());
+    ctx.request_repaint();
+    let r=motion::lens_follow(slots,drag.centre);let s=drag.stretch;
+    Some(Rect::from_center_size(r.center(),Vec2::new(r.width()*(1.0+s),r.height()*(1.0-0.7*s))))
+}
+
 fn icon_moon(dark:bool)->f32{if dark{1.0}else{0.0}}
 
 /// The theme icon (a 24-unit box): `moon` 0 = sun (core r 5, eight rays), 1 = moon (core r 7.75 with a bite, rays

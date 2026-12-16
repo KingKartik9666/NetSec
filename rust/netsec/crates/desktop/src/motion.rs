@@ -130,6 +130,25 @@ impl Glide{
         let zeta=(-ln/(std::f32::consts::PI.powi(2)+ln*ln).sqrt()).clamp(0.52,0.92);
         Self{from,to,zeta,p:0.0,v:0.0,t:0.0,stretch:(dist/1100.0+0.06).min(0.2)}
     }
+    /// A glide that starts at the speed the dragged lens was released with (`velocity`, points per second along x),
+    /// damped harder until its swing still fits the overshoot cap.
+    pub fn thrown(from:Rect,to:Rect,edge:bool,velocity:f32)->Self{
+        let mut g=Self::new(from,to,edge);
+        let dx=to.center().x-from.center().x;
+        g.v=if dx.abs()>1.0{(velocity/dx).clamp(-10.0,10.0)}else{0.0};
+        if g.v!=0.0{
+            let dist=(to.center()-from.center()).length();
+            let cap=1.0+((if edge{7.0f32}else{24.0})/dist.max(1.0)).min(0.12);
+            while g.zeta<1.0&&Self::peak(g.zeta,g.v)>cap{g.zeta=(g.zeta+0.04).min(1.0);}
+        }
+        g
+    }
+    /// The furthest the spring travels (1 = the target) from rest at 0 with starting speed `v`.
+    fn peak(zeta:f32,v:f32)->f32{
+        let (k,c)=(102.70f32,2.0*zeta*10.134);let (mut p,mut v,mut top)=(0.0f32,v,0.0f32);
+        for _ in 0..480{let h=1.0/240.0;v+=(k*(1.0-p)-c*v)*h;p+=v*h;top=top.max(p);}
+        top
+    }
     pub fn settled(rect:Rect)->Self{Self{from:rect,to:rect,zeta:1.0,p:1.0,v:0.0,t:9.0,stretch:0.0}}
     pub fn target(&self)->Rect{self.to}
     /// Advances by `dt`; returns true while moving.
@@ -153,6 +172,38 @@ impl Glide{
     }
     /// Whether the glide is still young enough to use the brighter "moving" lens fill (682 ms).
     pub fn moving(&self)->bool{self.t<0.682&&self.stretch>0.0}
+}
+
+/// Past the first or last tab a dragged lens moves less and less (Apple's rubber band, 60-point dimension).
+pub fn rubberband(over:f32)->f32{over*60.0*0.55/(60.0+0.55*over.abs())}
+
+/// The lens while dragged with its centre at `centre` (LiquidNav.tsx `follow`): over a tab it is that tab; between two
+/// it blends their sizes so it glides continuously; past either end it rubber-bands. `slots` are the tabs, left to right.
+pub fn lens_follow(slots:&[Rect],centre:f32)->Rect{
+    let (Some(first),Some(last))=(slots.first(),slots.last()) else{return Rect::NOTHING};
+    let at=|r:&Rect,x:f32|Rect::from_center_size(Pos2::new(x,r.center().y),r.size());
+    if centre<=first.center().x{return at(first,first.center().x-rubberband(first.center().x-centre));}
+    if centre>=last.center().x{return at(last,last.center().x+rubberband(centre-last.center().x));}
+    let i=slots.windows(2).position(|w|centre<=w[1].center().x).unwrap_or(0);
+    let (a,b)=(slots[i],slots[i+1]);
+    let t=(centre-a.center().x)/(b.center().x-a.center().x);
+    let l=|p:f32,q:f32|p+(q-p)*t;
+    Rect::from_center_size(Pos2::new(centre,l(a.center().y,b.center().y)),Vec2::new(l(a.width(),b.width()),l(a.height(),b.height())))
+}
+
+/// The tab a released lens is thrown to: the one nearest where its momentum points (Apple's scroll projection with a
+/// 0.99 deceleration, so a flick carries about a tenth of a second of travel and a slow release lands where let go).
+pub fn throw_target(slots:&[Rect],centre:f32,velocity:f32)->usize{
+    let aim=centre+velocity/1000.0*0.99/(1.0-0.99);
+    slots.iter().enumerate().min_by(|(_,a),(_,b)|(a.center().x-aim).abs().total_cmp(&(b.center().x-aim).abs())).map_or(0,|(i,_)|i)
+}
+
+/// Pointer speed along x in points per second from recent `(time, x)` samples; zero when the pointer was held still
+/// for 80 ms before `now` (no momentum).
+pub fn drag_speed(samples:&[(f64,f32)],now:f64)->f32{
+    let (Some(first),Some(last))=(samples.first(),samples.last()) else{return 0.0};
+    if samples.len()<2||now-last.0>0.08{return 0.0;}
+    (last.1-first.1)/((last.0-first.0).max(0.001) as f32)
 }
 
 /// Linear interpolation of premultiplied colours.
@@ -562,6 +613,38 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
                 for (g,w) in got.to_array().iter().zip(want){assert!((*g as f32-w).abs()<=1.0,"{px:?} -> {got:?}, want {want:?}");}
             }
         }
+    }
+    fn tabs()->Vec<Rect>{
+        let mut x=0.0;[60.0,110.0,100.0,70.0,50.0].iter().map(|w|{let r=Rect::from_min_size(Pos2::new(x,0.0),Vec2::new(*w,44.0));x+=w+2.0;r}).collect()
+    }
+    /// Dragging the lens (LiquidNav.tsx `follow`): over a tab it is that tab; between two it blends their widths, so it
+    /// glides under the pointer; past either end it rubber-bands instead of leaving the tray.
+    #[test]fn a_dragged_lens_follows_blends_and_rubber_bands(){
+        let s=tabs();
+        let on=lens_follow(&s,s[1].center().x);assert!((on.width()-s[1].width()).abs()<1e-3&&(on.center().x-s[1].center().x).abs()<1e-3);
+        let half=(s[1].center().x+s[2].center().x)/2.0;let between=lens_follow(&s,half);
+        assert!((between.width()-(s[1].width()+s[2].width())/2.0).abs()<1e-3&&(between.center().x-half).abs()<1e-3,"{between:?}");
+        let past=lens_follow(&s,s[4].center().x+200.0);
+        assert!(past.center().x>s[4].center().x&&past.center().x<s[4].center().x+40.0,"rubber band: {past:?}");
+        let before=lens_follow(&s,s[0].center().x-200.0);assert!(before.center().x<s[0].center().x&&before.center().x>s[0].center().x-40.0);
+    }
+    /// A slow release lands on the nearest tab; a flick carries the lens on (Apple's projection, about 0.1 s of travel).
+    #[test]fn a_released_lens_lands_where_its_momentum_points(){
+        let s=tabs();
+        assert_eq!(throw_target(&s,s[1].center().x+20.0,0.0),1);
+        assert_eq!(throw_target(&s,s[1].center().x+20.0,1200.0),2,"a flick right moves on a tab");
+        assert_eq!(throw_target(&s,s[1].center().x,-1500.0),0);
+        assert_eq!(throw_target(&s,s[4].center().x,5000.0),4,"never past the last tab");
+    }
+    /// A thrown lens leaves at the release speed (moving the right way at once) and still settles on the tab with its
+    /// swing capped.
+    #[test]fn a_thrown_glide_keeps_its_speed_and_settles(){
+        let (from,to)=(Rect::from_min_size(Pos2::new(100.0,0.0),Vec2::new(80.0,44.0)),Rect::from_min_size(Pos2::new(300.0,0.0),Vec2::new(80.0,44.0)));
+        let mut g=Glide::thrown(from,to,false,900.0);
+        g.step(1.0/120.0);assert!(g.rect().center().x>from.center().x+4.0,"leaves at speed: {:?}",g.rect());
+        let mut top=0.0f32;for _ in 0..600{g.step(1.0/120.0);top=top.max(g.rect().center().x);}
+        assert!(g.done()&&(g.rect().center().x-to.center().x).abs()<0.5);
+        assert!(top<=to.center().x+24.0+1.0,"swing {top}");
     }
     #[test]fn smoothstep_is_flat_at_both_ends(){
         assert_eq!((smoothstep(-1.0),smoothstep(0.0),smoothstep(1.0),smoothstep(2.0)),(0.0,0.0,1.0,1.0));
