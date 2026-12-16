@@ -93,6 +93,12 @@ fn hwnd_of(handle:&impl raw_window_handle::HasWindowHandle)->Option<windows_sys:
     Some(win32.hwnd.get() as windows_sys::Win32::Foundation::HWND)
 }
 
+/// The window's handle as a number, so it can cross to the capture worker's thread.
+#[cfg(windows)]
+pub fn window_id(handle:&impl raw_window_handle::HasWindowHandle)->Option<isize>{hwnd_of(handle).map(|h|h as isize)}
+#[cfg(not(windows))]
+pub fn window_id(_handle:&impl raw_window_handle::HasWindowHandle)->Option<isize>{None}
+
 /// The frameless window keeps Windows 11 rounded corners and the system drop shadow, and its border follows the
 /// theme. No system backdrop (owner, 16 Dec: no Windows Acrylic): the Modern look's see-through and blur are the app's
 /// own. Best effort: older Windows versions ignore the attributes.

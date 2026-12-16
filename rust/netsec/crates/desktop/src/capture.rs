@@ -1,0 +1,440 @@
+//! Modern's blur (owner, 16 Dec: "a complete transparent window like glass and we will post process blurs and settings
+//! into app window"). Windows only lets an app see what lies behind its own window by capturing the screen, so while
+//! the Glass slider is between Clear and Matte NetSec
+//! 1. leaves its window out of screen capture (`WDA_EXCLUDEFROMCAPTURE`): the capture then shows what is behind the
+//!    window, and screenshots, recordings and screen sharing see through NetSec as well;
+//! 2. captures the monitor holding the window with Windows Graphics Capture on a worker thread, shrinks each frame on
+//!    the GPU to the mip level that suits the blur, finishes the blur on the CPU and hands the image to the window;
+//! 3. draws that image under the page tint, mapped to where the window sits on the monitor.
+//!
+//! Clear, Matte and the Legacy look never capture. If the exclusion or the capture is refused the blur stays off for
+//! the session and the slider only sets the tint (capturing without the exclusion would blur the window into itself).
+use egui::{Pos2,Rect};
+use std::sync::{Arc,Condvar,Mutex};
+use std::time::Duration;
+
+/// Whether the blur is wanted: the Modern look (or the ease into it) with the slider strictly between Clear and Matte,
+/// and a window on screen.
+pub fn wanted(clear:f32,glass:f32,minimized:bool)->bool{clear>0.0&&glass>0.0&&glass<1.0&&!minimized}
+
+/// The mip level to read back for a blur of `sigma` physical pixels, and the blur left to do there. Each level halves
+/// the image; the level is the smallest at which at least 1.5 pixels of blur remain, so the image is smooth before
+/// it is scaled up again. Shrinking (a box per level) and the bilinear scale-up add about a quarter of a level pixel of
+/// variance, which the remainder leaves out.
+pub fn level_for(sigma:f32,levels:u32)->(u32,f32){
+    if sigma<=0.5{return (0,0.0);}
+    let mut level=0;
+    while level+1<levels&&sigma/((1u32<<(level+1)) as f32)>=1.5{level+=1;}
+    let at=sigma/((1u32<<level) as f32);
+    (level,(at*at-if level>0{0.25}else{0.0}).max(0.0).sqrt())
+}
+
+/// A Gaussian blur of `sigma` pixels on an opaque RGBA image, as three box blurs each way (edges clamp).
+pub fn blur(rgba:&mut [u8],w:usize,h:usize,sigma:f32){
+    if sigma<0.3||w==0||h==0{return;}
+    let mut scratch=vec![0u8;rgba.len()];
+    for size in box_sizes(sigma){
+        let r=(size-1)/2;
+        box_pass(rgba,&mut scratch,w,h,r,true);
+        box_pass(&scratch,rgba,w,h,r,false);
+    }
+}
+
+/// Three box widths (odd) whose successive application approximates a Gaussian of `sigma` (Kovesi, "Fast almost-Gaussian
+/// filtering", 2010).
+fn box_sizes(sigma:f32)->[usize;3]{
+    let n=3.0;
+    let ideal=(12.0*sigma*sigma/n+1.0).sqrt();
+    let mut lower=ideal.floor() as i32;if lower%2==0{lower-=1;}
+    let lower=lower.max(1);
+    let m=((12.0*sigma*sigma-n*(lower*lower) as f32-4.0*n*lower as f32-3.0*n)/(-4.0*lower as f32-4.0)).round() as i32;
+    [0,1,2].map(|i|if i<m{lower as usize}else{(lower+2) as usize})
+}
+
+/// One box blur of radius `r` along rows (`horizontal`) or columns, from `src` into `dst`; alpha is left opaque.
+fn box_pass(src:&[u8],dst:&mut [u8],w:usize,h:usize,r:usize,horizontal:bool){
+    let (lines,len,step,stride)=if horizontal{(h,w,4,w*4)}else{(w,h,w*4,4)};
+    let div=(2*r+1) as u32;
+    for line in 0..lines{
+        let base=line*stride;
+        let at=|k:isize,c:usize|src[base+(k.clamp(0,len as isize-1) as usize)*step+c] as u32;
+        for c in 0..3{
+            let mut sum:u32=(-(r as isize)..=r as isize).map(|k|at(k,c)).sum();
+            for k in 0..len{
+                dst[base+k*step+c]=((sum+div/2)/div) as u8;
+                sum+=at(k as isize+r as isize+1,c);sum-=at(k as isize-r as isize,c);
+            }
+        }
+        for k in 0..len{dst[base+k*step+3]=255;}
+    }
+}
+
+/// Where the captured monitor image goes: the window's client area (physical origin and size on the desktop) clipped to
+/// the monitor, as a rectangle in points within the window and the matching texture coordinates. `None` when the window
+/// is off that monitor.
+pub fn placement(origin:[i32;2],size:[i32;2],monitor:[i32;4],ppp:f32)->Option<(Rect,Rect)>{
+    let (l,t)=(origin[0].max(monitor[0]),origin[1].max(monitor[1]));
+    let (r,b)=((origin[0]+size[0]).min(monitor[2]),(origin[1]+size[1]).min(monitor[3]));
+    if r<=l||b<=t||monitor[2]<=monitor[0]||monitor[3]<=monitor[1]{return None;}
+    let local=|x:i32,y:i32|Pos2::new((x-origin[0]) as f32/ppp,(y-origin[1]) as f32/ppp);
+    let (mw,mh)=((monitor[2]-monitor[0]) as f32,(monitor[3]-monitor[1]) as f32);
+    let uv=|x:i32,y:i32|Pos2::new((x-monitor[0]) as f32/mw,(y-monitor[1]) as f32/mh);
+    Some((Rect::from_min_max(local(l,t),local(r,b)),Rect::from_min_max(uv(l,t),uv(r,b))))
+}
+
+/// What the window asks of the worker.
+#[derive(Clone,Copy,PartialEq,Debug)]
+struct Want{hwnd:isize,sigma:f32,every:Duration,run:bool,quit:bool}
+
+/// One blurred capture: the image and the monitor it covers (physical desktop pixels: left, top, right, bottom).
+struct Shot{image:egui::ColorImage,monitor:[i32;4]}
+
+#[derive(Default)]
+struct State{want:Option<Want>,shot:Option<Shot>,error:Option<String>}
+
+#[derive(Default)]
+struct Shared{state:Mutex<State>,wake:Condvar}
+
+/// The window's side of the capture: switches the exclusion, steers the worker and keeps the newest image as a texture.
+#[derive(Default)]
+pub struct Behind{
+    shared:Arc<Shared>,
+    started:bool,
+    excluded:bool,
+    /// Why the blur is off for this session (exclusion or capture refused).
+    failed:Option<String>,
+    texture:Option<egui::TextureHandle>,
+    monitor:[i32;4],
+}
+
+impl Behind{
+    /// Called every frame. `on`: the blur is wanted (see `wanted`); `sigma`: its strength in physical pixels; `saver`: on
+    /// battery. Returns the texture to draw and the monitor it covers, once the first image has arrived. The screen
+    /// behind is read at most 30 times a second, 15 without focus and 10 on battery.
+    pub fn update(&mut self,ctx:&egui::Context,hwnd:Option<isize>,on:bool,sigma:f32,saver:bool)->Option<(egui::TextureId,[i32;4])>{
+        let on=on&&self.failed.is_none();
+        let Some(hwnd)=hwnd else{return None};
+        if on&&!self.excluded{
+            if exclude(hwnd,true){self.excluded=true;}else{self.failed=Some("Windows did not let NetSec leave its window out of screen capture.".into());return None;}
+        }
+        if !on&&self.excluded{exclude(hwnd,false);self.excluded=false;}
+        let focused=ctx.input(|i|i.viewport().focused.unwrap_or(true));
+        let want=Want{hwnd,sigma,every:Duration::from_millis(if saver{100}else if focused{33}else{66}),run:on,quit:false};
+        let (shot,error)={
+            let mut state=self.shared.state.lock().expect("capture state");
+            if state.want!=Some(want){state.want=Some(want);self.shared.wake.notify_one();}
+            (state.shot.take(),state.error.take())
+        };
+        if let Some(error)=error{
+            self.failed=Some(error);
+            if self.excluded{exclude(hwnd,false);self.excluded=false;}
+            self.texture=None;return None;
+        }
+        if on&&!self.started{self.started=true;spawn(self.shared.clone(),ctx.clone());}
+        if !on{self.texture=None;return None;}
+        if let Some(shot)=shot{
+            self.monitor=shot.monitor;
+            match &mut self.texture{
+                Some(texture)=>texture.set(shot.image,egui::TextureOptions::LINEAR),
+                None=>self.texture=Some(ctx.load_texture("netsec-behind",shot.image,egui::TextureOptions::LINEAR)),
+            }
+        }
+        self.texture.as_ref().map(|t|(t.id(),self.monitor))
+    }
+
+    /// Why the blur is unavailable this session, if it is.
+    pub fn failure(&self)->Option<&str>{self.failed.as_deref()}
+}
+
+impl Drop for Behind{
+    fn drop(&mut self){
+        if let Ok(mut state)=self.shared.state.lock(){
+            if let Some(want)=&mut state.want{want.quit=true;}else{state.want=Some(Want{hwnd:0,sigma:0.0,every:Duration::ZERO,run:false,quit:true});}
+        }
+        self.shared.wake.notify_one();
+    }
+}
+
+#[cfg(windows)]
+fn exclude(hwnd:isize,on:bool)->bool{
+    use windows::Win32::{Foundation::HWND,UI::WindowsAndMessaging::{GetWindowDisplayAffinity,SetWindowDisplayAffinity,WDA_EXCLUDEFROMCAPTURE,WDA_NONE}};
+    let (window,affinity)=(HWND(hwnd as *mut core::ffi::c_void),if on{WDA_EXCLUDEFROMCAPTURE}else{WDA_NONE});
+    // SAFETY: hwnd is this process's live top-level window; the out pointer is a local u32.
+    unsafe{
+        if SetWindowDisplayAffinity(window,affinity).is_err(){return false;}
+        let mut now=0u32;
+        GetWindowDisplayAffinity(window,&mut now).is_ok()&&now==affinity.0
+    }
+}
+#[cfg(not(windows))]
+fn exclude(_hwnd:isize,_on:bool)->bool{false}
+
+/// The window's client area on the desktop: its physical top-left corner.
+#[cfg(windows)]
+pub fn client_origin(hwnd:isize)->Option<[i32;2]>{
+    use windows::Win32::{Foundation::{HWND,POINT},Graphics::Gdi::ClientToScreen};
+    let mut at=POINT{x:0,y:0};
+    // SAFETY: hwnd is this process's live top-level window; the point is a local.
+    unsafe{ClientToScreen(HWND(hwnd as *mut core::ffi::c_void),&mut at)}.as_bool().then_some([at.x,at.y])
+}
+#[cfg(not(windows))]
+pub fn client_origin(_hwnd:isize)->Option<[i32;2]>{None}
+
+#[cfg(windows)]
+fn spawn(shared:Arc<Shared>,ctx:egui::Context){
+    let worker=shared.clone();
+    let spawned=std::thread::Builder::new().name("netsec-behind".into()).spawn(move||{
+        if let Err(error)=worker::run(&worker,&ctx){
+            if let Ok(mut state)=worker.state.lock(){state.error=Some(format!("The screen behind the window could not be captured ({}).",error.message()));}
+            ctx.request_repaint();
+        }
+    });
+    if spawned.is_err(){
+        // Reported on the next frame like any other failure.
+        if let Ok(mut state)=shared.state.lock(){state.error=Some("The capture thread could not start.".into());}
+    }
+}
+#[cfg(not(windows))]
+fn spawn(shared:Arc<Shared>,_ctx:egui::Context){
+    if let Ok(mut state)=shared.state.lock(){state.error=Some("The blur needs Windows.".into());}
+}
+
+#[cfg(windows)]
+mod worker{
+    use super::{Shared,Shot,blur,level_for};
+    use std::time::{Duration,Instant};
+    use windows::{
+        Foundation::TimeSpan,
+        Graphics::{Capture::{Direct3D11CaptureFramePool,GraphicsCaptureAccess,GraphicsCaptureAccessKind,GraphicsCaptureItem,GraphicsCaptureSession},
+            DirectX::{Direct3D11::IDirect3DDevice,DirectXPixelFormat},SizeInt32},
+        Win32::{
+            Foundation::{HMODULE,HWND},
+            Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE,Direct3D11::*,Dxgi::{Common::{DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_SAMPLE_DESC},IDXGIDevice},
+                Gdi::{GetMonitorInfoW,HMONITOR,MONITOR_DEFAULTTONEAREST,MONITORINFO,MonitorFromWindow}},
+            System::WinRT::{Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice,IDirect3DDxgiInterfaceAccess},Graphics::Capture::IGraphicsCaptureItemInterop,
+                RO_INIT_MULTITHREADED,RoInitialize},
+        },
+        core::{HRESULT,Interface,Result,factory},
+    };
+
+    /// A running capture of one monitor.
+    struct Live{monitor:HMONITOR,rect:[i32;4],pool:Direct3D11CaptureFramePool,session:GraphicsCaptureSession,size:SizeInt32}
+    impl Drop for Live{fn drop(&mut self){let _=self.session.Close();let _=self.pool.Close();}}
+
+    /// The last frame with its mip chain, and one CPU-readable texture per level read so far.
+    #[derive(Default)]
+    struct Chain{texture:Option<ID3D11Texture2D>,view:Option<ID3D11ShaderResourceView>,size:(u32,u32),levels:u32,staging:Vec<Option<ID3D11Texture2D>>}
+
+    pub fn run(shared:&Shared,ctx:&egui::Context)->Result<()>{
+        // SAFETY: called once on this fresh worker thread.
+        unsafe{RoInitialize(RO_INIT_MULTITHREADED)?};
+        let (device,context)=unsafe{
+            let (mut device,mut context)=(None,None);
+            D3D11CreateDevice(None,D3D_DRIVER_TYPE_HARDWARE,HMODULE::default(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,None,D3D11_SDK_VERSION,Some(&mut device),None,Some(&mut context))?;
+            (device.ok_or_else(windows::core::Error::empty)?,context.ok_or_else(windows::core::Error::empty)?)
+        };
+        let direct:IDirect3DDevice=unsafe{CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?}.cast()?;
+        if !GraphicsCaptureSession::IsSupported()?{return Err(windows::core::Error::new(HRESULT(-1),"screen capture is not supported here"));}
+        borderless();
+        let (mut live,mut chain)=(None::<Live>,Chain::default());
+        let (mut fresh,mut done):(bool,Option<f32>)=(false,None);
+        loop{
+            let want={
+                let mut state=shared.state.lock().expect("capture state");
+                // Paused: drop the capture and sleep until something changes.
+                if !state.want.is_some_and(|w|w.run||w.quit){
+                    (live,chain,done)=(None,Chain::default(),None);
+                    while !state.want.is_some_and(|w|w.run||w.quit){state=shared.wake.wait(state).expect("capture state");}
+                }
+                state.want.expect("a request")
+            };
+            if want.quit{return Ok(());}
+            let monitor=unsafe{MonitorFromWindow(HWND(want.hwnd as *mut core::ffi::c_void),MONITOR_DEFAULTTONEAREST)};
+            if live.as_ref().is_none_or(|l|l.monitor!=monitor){
+                // The old capture closes before the new one opens.
+                drop(live.take());(chain,done)=(Chain::default(),None);
+                // The window has just been left out of capture; give the compositor a frame or two to apply that
+                // before the first image is taken (it would otherwise show the window blurred into itself).
+                std::thread::sleep(Duration::from_millis(60));
+                live=Some(start(&direct,monitor)?);
+            }
+            let live=live.as_mut().expect("a capture");
+            let mut newest=None;
+            loop{
+                match live.pool.TryGetNextFrame(){
+                    Ok(frame)=>{if let Some(old)=newest.replace(frame){let _=old.Close();}}
+                    // windows-rs reports "no frame yet" as an error with a zero code.
+                    Err(error) if error.code()==HRESULT(0)=>break,
+                    Err(error)=>return Err(error),
+                }
+            }
+            if let Some(frame)=newest{
+                let content=frame.ContentSize()?;
+                if content!=live.size{
+                    live.pool.Recreate(&direct,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,content)?;live.size=content;
+                }else{
+                    let texture:ID3D11Texture2D=unsafe{frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?};
+                    chain.take(&device,&context,&texture)?;fresh=true;
+                }
+                frame.Close()?;
+            }
+            if chain.texture.is_some()&&(fresh||done.is_none_or(|d|(d-want.sigma).abs()>0.25)){
+                let started=Instant::now();
+                let (level,rest)=level_for(want.sigma,chain.levels);
+                let (w,h,mut rgba)=chain.read(&device,&context,level)?;
+                blur(&mut rgba,w,h,rest);
+                let image=egui::ColorImage::from_rgba_unmultiplied([w,h],&rgba);
+                if let Ok(mut state)=shared.state.lock(){state.shot=Some(Shot{image,monitor:live.rect});}
+                ctx.request_repaint();
+                (fresh,done)=(false,Some(want.sigma));
+                // Full-size work (a light blur) is the costliest: it is never repeated faster than every 66 ms.
+                if level==0{std::thread::sleep(Duration::from_millis(66).saturating_sub(started.elapsed()));}
+            }
+            let state=shared.state.lock().expect("capture state");
+            let _=shared.wake.wait_timeout_while(state,want.every,|s|s.want==Some(want));
+        }
+    }
+
+    /// Asks once for capture without the yellow screen border (granted to desktop apps without a prompt); best effort.
+    fn borderless(){
+        let Ok(request)=GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) else{return};
+        let began=Instant::now();
+        while request.Status().is_ok_and(|s|s.0==0)&&began.elapsed()<Duration::from_secs(2){std::thread::sleep(Duration::from_millis(10));}
+        let _=request.GetResults();
+    }
+
+    fn start(direct:&IDirect3DDevice,monitor:HMONITOR)->Result<Live>{
+        let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+        unsafe{GetMonitorInfoW(monitor,&mut info).ok()?};
+        let r=info.rcMonitor;
+        let item:GraphicsCaptureItem=unsafe{factory::<GraphicsCaptureItem,IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?};
+        let size=item.Size()?;
+        let pool=Direct3D11CaptureFramePool::CreateFreeThreaded(direct,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size)?;
+        let session=pool.CreateCaptureSession(&item)?;
+        let _=session.SetIsCursorCaptureEnabled(false);
+        let _=session.SetIsBorderRequired(false);
+        let _=session.SetMinUpdateInterval(TimeSpan{Duration:33*10_000});
+        session.StartCapture()?;
+        Ok(Live{monitor,rect:[r.left,r.top,r.right,r.bottom],pool,session,size})
+    }
+
+    impl Chain{
+        /// Copies a captured frame into the mip-chained texture (made to its size) and builds the smaller levels.
+        fn take(&mut self,device:&ID3D11Device,context:&ID3D11DeviceContext,frame:&ID3D11Texture2D)->Result<()>{
+            let mut desc=D3D11_TEXTURE2D_DESC::default();
+            unsafe{frame.GetDesc(&mut desc)};
+            if self.texture.is_none()||self.size!=(desc.Width,desc.Height){
+                *self=Chain::default();
+                let chained=texture(device,desc.Width,desc.Height,0,D3D11_USAGE_DEFAULT,(D3D11_BIND_SHADER_RESOURCE.0|D3D11_BIND_RENDER_TARGET.0) as u32,0,D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32)?;
+                let mut view=None;
+                unsafe{device.CreateShaderResourceView(&chained,None,Some(&mut view))?};
+                self.levels=32-desc.Width.max(desc.Height).leading_zeros();
+                self.staging=vec![None;self.levels as usize];
+                (self.texture,self.view,self.size)=(Some(chained),view,(desc.Width,desc.Height));
+            }
+            let (Some(chained),Some(view))=(&self.texture,&self.view) else{return Ok(())};
+            unsafe{
+                context.CopySubresourceRegion(chained,0,0,0,0,frame,0,None);
+                context.GenerateMips(view);
+            }
+            Ok(())
+        }
+
+        /// Reads one level back as tightly packed RGBA: (width, height, pixels).
+        fn read(&mut self,device:&ID3D11Device,context:&ID3D11DeviceContext,level:u32)->Result<(usize,usize,Vec<u8>)>{
+            let (w,h)=((self.size.0>>level).max(1),(self.size.1>>level).max(1));
+            let slot=&mut self.staging[level as usize];
+            if slot.is_none(){*slot=Some(texture(device,w,h,1,D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ.0 as u32,0)?);}
+            let (Some(staging),Some(chained))=(slot.as_ref(),&self.texture) else{return Err(windows::core::Error::empty())};
+            let row=w as usize*4;
+            let mut out=vec![0u8;row*h as usize];
+            unsafe{
+                context.CopySubresourceRegion(staging,0,0,0,0,chained,level,None);
+                let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
+                context.Map(staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
+                for y in 0..h as usize{
+                    // SAFETY: the mapped level holds `h` rows of at least `row` bytes, `RowPitch` apart.
+                    let src=std::slice::from_raw_parts((mapped.pData as *const u8).add(y*mapped.RowPitch as usize),row);
+                    let dst=&mut out[y*row..(y+1)*row];
+                    for (d,s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)){d.copy_from_slice(&[s[2],s[1],s[0],255]);}
+                }
+                context.Unmap(staging,0);
+            }
+            Ok((w as usize,h as usize,out))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn texture(device:&ID3D11Device,w:u32,h:u32,mips:u32,usage:D3D11_USAGE,bind:u32,cpu:u32,misc:u32)->Result<ID3D11Texture2D>{
+        let desc=D3D11_TEXTURE2D_DESC{Width:w,Height:h,MipLevels:mips,ArraySize:1,Format:DXGI_FORMAT_B8G8R8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Usage:usage,BindFlags:bind,CPUAccessFlags:cpu,MiscFlags:misc};
+        let mut out=None;
+        unsafe{device.CreateTexture2D(&desc,None,Some(&mut out))?};
+        out.ok_or_else(windows::core::Error::empty)
+    }
+}
+
+#[cfg(test)]mod tests{
+    use super::*;
+
+    #[test]fn the_blur_runs_only_between_clear_and_matte_in_modern(){
+        assert!(wanted(1.0,0.6,false));assert!(wanted(0.3,0.01,false));
+        assert!(!wanted(1.0,0.0,false),"Clear");assert!(!wanted(1.0,1.0,false),"Matte");
+        assert!(!wanted(0.0,0.6,false),"Legacy");assert!(!wanted(1.0,0.6,true),"minimised");
+    }
+
+    /// The level leaves at least 1.5 pixels of blur to finish (so the scaled-up image is smooth), and the total comes
+    /// back to the requested strength.
+    #[test]fn the_mip_level_leaves_a_smooth_remainder(){
+        assert_eq!(level_for(0.0,11),(0,0.0));
+        let (level,rest)=level_for(1.0,11);assert_eq!(level,0);assert!((rest-1.0).abs()<1e-6);
+        for sigma in [3.0f32,7.5,20.0,37.5,45.0]{
+            let (level,rest)=level_for(sigma,11);
+            let scale=(1u32<<level) as f32;
+            assert!(level>0&&sigma/scale>=1.5&&sigma/(2.0*scale)<1.5,"sigma {sigma}: level {level}");
+            assert!(((rest*rest+0.25).sqrt()*scale-sigma).abs()<1e-3,"sigma {sigma}: {rest}");
+        }
+        assert_eq!(level_for(37.5,11).0,4);
+        assert_eq!(level_for(500.0,3).0,2,"never past the last level");
+    }
+
+    fn image(w:usize,h:usize,f:impl Fn(usize,usize)->[u8;3])->Vec<u8>{
+        let mut out=Vec::with_capacity(w*h*4);
+        for y in 0..h{for x in 0..w{let [r,g,b]=f(x,y);out.extend([r,g,b,255]);}}
+        out
+    }
+
+    #[test]fn the_blur_keeps_flat_colour_and_spreads_a_point_like_a_gaussian(){
+        let (w,h)=(41,9);
+        let mut flat=image(w,h,|_,_|[30,140,220]);let before=flat.clone();
+        blur(&mut flat,w,h,4.0);assert_eq!(flat,before);
+        // A bright column: its spread across x matches sigma, sums are kept, and it stays centred.
+        let sigma=3.0;
+        let mut line=image(w,h,|x,_|if x==20{[255,255,255]}else{[0,0,0]});
+        blur(&mut line,w,h,sigma);
+        let row:Vec<f32>=(0..w).map(|x|line[(4*w+x)*4] as f32).collect();
+        let total:f32=row.iter().sum();
+        assert!((total-255.0).abs()<12.0,"{total}");
+        let mean=row.iter().enumerate().map(|(x,v)|x as f32*v).sum::<f32>()/total;
+        let variance=row.iter().enumerate().map(|(x,v)|(x as f32-mean).powi(2)*v).sum::<f32>()/total;
+        assert!((mean-20.0).abs()<0.2,"{mean}");
+        assert!((variance.sqrt()-sigma).abs()<0.4,"{}",variance.sqrt());
+        assert!(line.chunks_exact(4).all(|p|p[3]==255));
+    }
+
+    /// The window's client area maps to its part of the monitor; past the monitor's edge it is clipped (that part gets
+    /// the tint only), and a window on another monitor gets nothing.
+    #[test]fn the_capture_lines_up_with_the_window(){
+        let monitor=[0,0,1920,1080];
+        let (rect,uv)=placement([100,50],[800,600],monitor,1.25).unwrap();
+        assert_eq!(rect,Rect::from_min_max(Pos2::ZERO,Pos2::new(640.0,480.0)));
+        assert!((uv.min.x-100.0/1920.0).abs()<1e-6&&(uv.max.y-650.0/1080.0).abs()<1e-6);
+        let (rect,uv)=placement([1500,-100],[800,600],monitor,1.0).unwrap();
+        assert_eq!(rect,Rect::from_min_max(Pos2::new(0.0,100.0),Pos2::new(420.0,600.0)));
+        assert_eq!((uv.max.x,uv.min.y),(1.0,0.0));
+        assert!(placement([2000,0],[800,600],monitor,1.0).is_none());
+        // A monitor left of the primary one has negative coordinates.
+        let (_,uv)=placement([-1800,0],[800,600],[-1920,0,0,1080],1.0).unwrap();
+        assert!((uv.min.x-120.0/1920.0).abs()<1e-6);
+    }
+}

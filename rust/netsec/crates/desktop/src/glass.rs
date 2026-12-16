@@ -261,7 +261,7 @@ pub fn panels(ctx:&egui::Context)->Vec<Rect>{
     /// At a fractional position the rims, sheen and shadow snap to the pixel grid with the fill, so the 1-px rim covers
     /// exactly one row of pixels just inside the border.
     #[test]fn glass_parts_share_the_pixel_grid(){
-        let t=crate::theme::Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear:0.0};
+        let t=crate::theme::Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear:0.0,glass:crate::prefs::GLASS_DEFAULT,behind:false};
         let rect=Rect::from_min_max(Pos2::new(10.3,20.6),Pos2::new(210.3,120.6));
         let Shape::Vec(parts)=shapes(rect,10.0,&t,Depth::Panel,None) else{panic!("a list of shapes")};
         let rim=parts.iter().find_map(|s|if let Shape::Path(p)=s{Some(p)}else{None}).expect("the rims");
@@ -311,7 +311,7 @@ pub fn panels(ctx:&egui::Context)->Vec<Rect>{
     }
     /// Header controls (nav tray, theme button, round icon buttons) cast no shadow (owner, 16 Dec); panels still do.
     #[test]fn controls_cast_no_shadow(){
-        let t=crate::theme::Theme{dark:true,p:crate::theme::Palette::DARK,motion:true,saver:false,clear:0.0};
+        let t=crate::theme::Theme{dark:true,p:crate::theme::Palette::DARK,motion:true,saver:false,clear:0.0,glass:crate::prefs::GLASS_DEFAULT,behind:false};
         let rect=Rect::from_min_size(Pos2::new(10.0,10.0),egui::vec2(420.0,54.0));
         let parts=|depth|{let Shape::Vec(parts)=shapes(rect,27.0,&t,depth,None) else{panic!("a list of shapes")};parts};
         assert!(!parts(Depth::Control).iter().any(|s|matches!(s,Shape::Mesh(_))),"a control casts a shadow");

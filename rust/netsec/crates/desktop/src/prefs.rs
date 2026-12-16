@@ -1,4 +1,5 @@
-//! Saved interface preferences (`preferences.json`, shared with the Electron build): the theme and the window look.
+//! Saved interface preferences (`preferences.json`, shared with the Electron build): the theme, the window look and
+//! Modern's Glass slider.
 use serde_json::{Map,Value};
 use std::path::Path;
 
@@ -24,9 +25,9 @@ fn read(dir:&Path)->Map<String,Value>{
 }
 
 /// Sets (or, with `None`, removes) one key and keeps every other; returns whether it will survive a restart.
-fn write(dir:&Path,key:&str,value:Option<&str>)->bool{
+fn write(dir:&Path,key:&str,value:Option<Value>)->bool{
     let mut map=read(dir);
-    match value{Some(value)=>{map.insert(key.into(),Value::from(value));},None=>{map.remove(key);}}
+    match value{Some(value)=>{map.insert(key.into(),value);},None=>{map.remove(key);}}
     serde_json::to_vec(&Value::Object(map)).ok().is_some_and(|bytes|crate::paths::write_atomic(&dir.join("preferences.json"),&bytes).is_ok())
 }
 
@@ -35,14 +36,25 @@ pub fn load(dir:&Path)->Theme{
 }
 
 /// Saves the theme and keeps every other key; returns whether it will survive a restart.
-pub fn save(dir:&Path,theme:Theme)->bool{write(dir,"theme",theme.key())}
+pub fn save(dir:&Path,theme:Theme)->bool{write(dir,"theme",theme.key().map(Value::from))}
 
 pub fn load_look(dir:&Path)->Look{
     match read(dir).get("look").and_then(Value::as_str){Some("legacy")=>Look::Legacy,_=>Look::Modern}
 }
 
 /// Saves the look and keeps every other key; returns whether it will survive a restart.
-pub fn save_look(dir:&Path,look:Look)->bool{write(dir,"look",Some(look.key()))}
+pub fn save_look(dir:&Path,look:Look)->bool{write(dir,"look",Some(Value::from(look.key())))}
+
+/// Modern's Glass slider until one is chosen: blurred, at the strongest blur (see `theme::glass_blur`).
+pub const GLASS_DEFAULT:f32=0.6;
+
+/// The Glass slider, 0 (Clear) to 1 (Matte), stored as a percentage under `"glass"`.
+pub fn load_glass(dir:&Path)->f32{
+    read(dir).get("glass").and_then(Value::as_f64).map_or(GLASS_DEFAULT,|v|(v as f32/100.0).clamp(0.0,1.0))
+}
+
+/// Saves the Glass slider as a whole percentage and keeps every other key; returns whether it will survive a restart.
+pub fn save_glass(dir:&Path,glass:f32)->bool{write(dir,"glass",Some(Value::from((glass.clamp(0.0,1.0)*100.0).round() as u8)))}
 
 #[cfg(test)]mod tests{
     use super::*;
@@ -68,5 +80,23 @@ pub fn save_look(dir:&Path,look:Look)->bool{write(dir,"look",Some(look.key()))}
         // An unknown value falls back to the default rather than failing.
         std::fs::write(dir.path().join("preferences.json"),r#"{"look":"glass"}"#).unwrap();
         assert_eq!(load_look(dir.path()),Look::Modern);
+    }
+    /// The Glass slider is stored as a whole percentage, survives a restart, keeps the other keys, and reads back
+    /// out-of-range or malformed values as the nearest end or the default.
+    #[test]fn glass_round_trip_keeps_the_look(){
+        let dir=tempfile::tempdir().unwrap();
+        let near=|a:f32,b:f32|(a-b).abs()<1e-6;
+        assert!(near(load_glass(dir.path()),GLASS_DEFAULT));
+        assert!(save_look(dir.path(),Look::Legacy));
+        assert!(save_glass(dir.path(),0.07));assert!(near(load_glass(dir.path()),0.07));
+        assert_eq!(load_look(dir.path()),Look::Legacy);
+        let raw:Value=serde_json::from_slice(&std::fs::read(dir.path().join("preferences.json")).unwrap()).unwrap();
+        assert_eq!(raw["glass"],7);
+        assert!(save_glass(dir.path(),0.0));assert_eq!(load_glass(dir.path()),0.0);
+        assert!(save_glass(dir.path(),1.0));assert_eq!(load_glass(dir.path()),1.0);
+        for (raw,want) in [(r#"{"glass":250}"#,1.0),(r#"{"glass":-3}"#,0.0),(r#"{"glass":"thick"}"#,GLASS_DEFAULT),(r#"{"glass":42.6}"#,0.426)]{
+            std::fs::write(dir.path().join("preferences.json"),raw).unwrap();
+            assert!(near(load_glass(dir.path()),want),"{raw}");
+        }
     }
 }

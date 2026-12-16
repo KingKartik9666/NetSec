@@ -301,6 +301,86 @@ pub fn segmented<T:PartialEq+Copy>(ui:&mut Ui,t:&Theme,id:&str,value:&mut T,opti
     changed
 }
 
+/// The slider thumb's radius; the track runs between the thumb's centres at either end.
+pub const THUMB:f32=11.0;
+
+/// A continuous glass slider (Settings › Appearance › Glass): any value from 0 to 1, like a volume control, with no
+/// stops. Press or drag anywhere on the track; arrows step 1 %, Shift+arrows and Page Up/Down 10 %, Home and End go
+/// to the ends. `marks` name points under the track (position 0..1, text). The response is marked changed whenever
+/// the value moves; `drag_stopped()` marks the end of a drag.
+pub fn glass_slider(ui:&mut Ui,t:&Theme,id:&str,label:&str,value:&mut f32,marks:&[(f32,&str)])->Response{
+    let enabled=ui.is_enabled();
+    let width=ui.available_width().min(420.0);
+    // Label row 20, 10 to the 28-tall track row, 6 to the marks (16).
+    let (outer,_)=ui.allocate_exact_size(Vec2::new(width,80.0),Sense::hover());
+    let hit=Rect::from_min_size(Pos2::new(outer.left(),outer.top()+30.0),Vec2::new(width,28.0));
+    let track=Rect::from_center_size(hit.center(),Vec2::new(width-2.0*THUMB,8.0));
+    let mut response=ui.interact(hit,ui.scope_id().with(id),Sense::click_and_drag());
+    let before=*value;
+    if let Some(pos)=response.interact_pointer_pos(){
+        *value=((pos.x-track.left())/track.width()).clamp(0.0,1.0);
+    }
+    if response.drag_started()||response.clicked(){response.request_focus();}
+    let percent=|v:f32|((v*100.0).round()/100.0).clamp(0.0,1.0);
+    if response.has_focus(){
+        ui.memory_mut(|m|m.set_focus_lock_filter(response.id,egui::EventFilter{horizontal_arrows:true,vertical_arrows:true,..Default::default()}));
+        let (delta,home,end)=ui.input(|i|{
+            let step=if i.modifiers.shift{0.10}else{0.01};
+            let up=(i.num_presses(egui::Key::ArrowRight)+i.num_presses(egui::Key::ArrowUp)) as f32;
+            let down=(i.num_presses(egui::Key::ArrowLeft)+i.num_presses(egui::Key::ArrowDown)) as f32;
+            ((up-down)*step+(i.num_presses(egui::Key::PageUp) as f32-i.num_presses(egui::Key::PageDown) as f32)*0.10,
+                i.key_pressed(egui::Key::Home),i.key_pressed(egui::Key::End))
+        });
+        if delta!=0.0{*value=percent(*value+delta);}
+        if home{*value=0.0;}
+        if end{*value=1.0;}
+    }
+    // Screen readers see and set a percentage.
+    {
+        use egui::accesskit::{Action,ActionData};
+        let (requested,steps)=ui.input(|i|{
+            let set=i.accesskit_action_requests(response.id,Action::SetValue).filter_map(|r|match r.data{Some(ActionData::NumericValue(v))=>Some(v),_=>None}).last();
+            (set,i.num_accesskit_action_requests(response.id,Action::Increment) as f32-i.num_accesskit_action_requests(response.id,Action::Decrement) as f32)
+        });
+        if let Some(v)=requested{*value=(v as f32/100.0).clamp(0.0,1.0);}
+        if steps!=0.0{*value=percent(*value+0.01*steps);}
+        ui.ctx().accesskit_node_builder(response.id,|node|{
+            node.set_min_numeric_value(0.0);node.set_max_numeric_value(100.0);node.set_numeric_value_step(1.0);
+            for action in [Action::SetValue,Action::Increment,Action::Decrement]{node.add_action(action);}
+        });
+    }
+    if *value!=before{response.mark_changed();}
+    let shown=(*value*100.0).round();
+    response.widget_info(||egui::WidgetInfo::slider(enabled,shown as f64,label));
+
+    let painter=ui.painter().clone();
+    let fade=|c:Color32|if enabled{c}else{c.gamma_multiply(0.45)};
+    let row=Rect::from_min_size(outer.min,Vec2::new(width,20.0));
+    painter.text(row.left_center(),Align2::LEFT_CENTER,label,FontId::new(13.0,theme::medium()),fade(t.p.ink));
+    painter.text(row.right_center(),Align2::RIGHT_CENTER,format!("{shown:.0}%"),FontId::new(13.0,theme::medium()),fade(t.p.muted));
+    let x=track.left()+track.width()**value;
+    // The empty track keeps a visible edge (WCAG 1.4.11 asks 3:1 of control boundaries; the thumb carries that here).
+    painter.add(glass::pill(track,fade(t.p.tint),Stroke::new(1.0,fade(t.p.rule_strong.gamma_multiply(0.55)))));
+    let fill=Rect::from_min_max(Pos2::new(track.left()-THUMB*0.5,track.top()),Pos2::new(x.max(track.left()),track.bottom()));
+    painter.add(glass::pill(fill,fade(t.p.accent.gamma_multiply(0.85)),Stroke::NONE));
+    for (at,text) in marks{
+        let mx=track.left()+track.width()*at.clamp(0.0,1.0);
+        let align=if *at<=0.0{Align2::LEFT_TOP}else if *at>=1.0{Align2::RIGHT_TOP}else{Align2::CENTER_TOP};
+        let ax=if *at<=0.0{hit.left()}else if *at>=1.0{hit.right()}else{mx};
+        painter.text(Pos2::new(ax,hit.bottom()+6.0),align,*text,FontId::new(12.0,theme::medium()),fade(t.p.muted));
+        if *at>0.0&&*at<1.0{painter.vline(mx,track.bottom()+3.0..=track.bottom()+7.0,Stroke::new(1.0,fade(t.p.rule_strong)));}
+    }
+    let lift=motion::approach(ui.ctx(),response.id.with("lift"),if response.dragged()||response.hovered(){1.0}else{0.0},t.tween(0.2));
+    let thumb=Rect::from_center_size(Pos2::new(x,track.center().y),Vec2::splat(2.0*(THUMB+lift)));
+    painter.add(glass::pill(thumb,fade(t.p.popup),Stroke::new(1.5,fade(t.p.accent))));
+    if enabled{lens_rims(&painter,t,thumb);}
+    focus_ring(ui,t,&response,thumb,THUMB+lift);
+    if enabled&&(response.hovered()||response.dragged()){
+        ui.ctx().set_cursor_icon(if response.dragged(){egui::CursorIcon::Grabbing}else{egui::CursorIcon::Grab});
+    }
+    response
+}
+
 /// The raised "lens" pill marking the current navigation item.
 pub fn lens_shape(painter:&egui::Painter,t:&Theme,rect:Rect,moving:bool){
     // No drop shadow under the lens (owner, 16 Dec): the rims alone lift it.
@@ -576,3 +656,63 @@ pub fn painter_text(painter:&egui::Painter,pos:Pos2,text:&str,size_px:f32,color:
 
 /// "12.3%" from a 0..1 share.
 pub fn percent(share:f64)->String{format!("{:.1}%",share*100.0)}
+
+#[cfg(test)]mod tests{
+    use super::*;
+    use egui_kittest::{Harness,kittest::{NodeT,Queryable}};
+
+    fn slider<'a>(start:f32)->Harness<'a,f32>{
+        Harness::builder().with_size([600.0,200.0]).with_context_setup(|ctx|theme::install_fonts(ctx))
+            .build_ui_state(|ui,value:&mut f32|{
+                let t=Theme{dark:false,p:theme::Palette::LIGHT,motion:false,saver:false,clear:0.0,glass:theme::GLASS_DEFAULT,behind:false};
+                glass_slider(ui,&t,"glass","Glass",value,&[(0.0,"Clear"),(0.6,"Blur"),(1.0,"Matte")]);
+            },start)
+    }
+    fn near(a:f32,b:f32)->bool{(a-b).abs()<1e-4}
+
+    /// Arrows step 1 %, Shift+arrows and Page keys 10 %, Home and End go to the ends; steps never pass the ends.
+    #[test]fn the_glass_slider_steps_from_the_keyboard(){
+        let mut h=slider(0.6);
+        h.get_by_label("Glass").focus();h.run();
+        let press=|h:&mut Harness<f32>,key:egui::Key,shift:bool|{
+            if shift{h.key_press_modifiers(egui::Modifiers::SHIFT,key)}else{h.key_press(key)}
+            h.run();*h.state()
+        };
+        assert!(near(press(&mut h,egui::Key::ArrowRight,false),0.61));
+        assert!(near(press(&mut h,egui::Key::ArrowLeft,true),0.51));
+        assert!(near(press(&mut h,egui::Key::PageUp,false),0.61));
+        assert!(near(press(&mut h,egui::Key::ArrowDown,false),0.60));
+        assert_eq!(press(&mut h,egui::Key::Home,false),0.0);
+        assert_eq!(press(&mut h,egui::Key::ArrowLeft,false),0.0);
+        assert_eq!(press(&mut h,egui::Key::End,false),1.0);
+        assert_eq!(press(&mut h,egui::Key::ArrowUp,true),1.0);
+    }
+
+    /// Like a volume control: a press lands exactly where it is, with no stops, and a drag follows the pointer.
+    #[test]fn the_glass_slider_follows_the_pointer_without_stops(){
+        let mut h=slider(0.6);
+        let rect=h.get_by_label("Glass").rect();
+        let at=|v:f32|Pos2::new(rect.left()+THUMB+v*(rect.width()-2.0*THUMB),rect.center().y);
+        let button=|pos:Pos2,pressed:bool|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        h.event(egui::Event::PointerMoved(at(0.237)));h.event(button(at(0.237),true));h.run();
+        assert!(near(*h.state(),0.237),"{}",h.state());
+        for v in [0.3,0.45,0.873]{h.event(egui::Event::PointerMoved(at(v)));h.run();}
+        assert!(near(*h.state(),0.873),"{}",h.state());
+        h.event(egui::Event::PointerMoved(Pos2::new(rect.right()+80.0,rect.center().y)));h.run();
+        assert_eq!(*h.state(),1.0,"past the end clamps");
+        h.event(button(Pos2::new(rect.right()+80.0,rect.center().y),false));h.run();
+        assert_eq!(*h.state(),1.0);
+    }
+
+    /// Screen readers hear the percentage and can set it or step it.
+    #[test]fn the_glass_slider_speaks_and_takes_percentages(){
+        let mut h=slider(0.6);
+        assert_eq!(h.get_by_label("Glass").accesskit_node().numeric_value(),Some(60.0));
+        h.get_by_label("Glass").set_value_accesskit(37.0);h.run();
+        assert!(near(*h.state(),0.37));
+        h.get_by_label("Glass").increment_accesskit();h.run();
+        assert!(near(*h.state(),0.38));
+        h.get_by_label("Glass").decrement_accesskit();h.get_by_label("Glass").decrement_accesskit();h.run();
+        assert!(near(*h.state(),0.36));
+    }
+}

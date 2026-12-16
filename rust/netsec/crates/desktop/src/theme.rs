@@ -1,6 +1,7 @@
 //! NetSec's look: the "Graphite & Iris" glass palette of the web build, Inter type (bundled), and egui styling.
 use egui::{Color32,CornerRadius,FontData,FontDefinitions,FontFamily,FontId,Margin,RichText,Shadow,Stroke,TextStyle,ThemePreference};
 use std::sync::Arc;
+pub use crate::prefs::GLASS_DEFAULT;
 
 #[derive(Clone,Copy,Debug)]
 pub struct Palette{
@@ -97,9 +98,30 @@ impl Palette{
     }
 }
 
-/// The Modern page tint's opacity over the desktop (the page colour at this alpha).
+/// The Modern page tint's opacity over the desktop at the default glass setting (the page colour at this alpha).
 pub const TINT_DARK:f32=0.80;
 pub const TINT_LIGHT:f32=0.74;
+/// The tint at Clear (glass 0): most of the desktop shows through, unblurred.
+pub const CLEAR_DARK:f32=0.40;
+pub const CLEAR_LIGHT:f32=0.36;
+/// The strongest blur of the desktop behind the window, in points (the Fluent acrylic recipe's 30), reached at the
+/// default glass setting.
+pub const BLUR_MAX:f32=30.0;
+
+/// The page tint's opacity at glass amount `s` (0 Clear, 1 Matte): from the Clear tint to the default tint at
+/// `GLASS_DEFAULT`, then on to opaque. Continuous, never thinning as `s` rises.
+pub fn glass_tint(dark:bool,s:f32)->f32{
+    let s=s.clamp(0.0,1.0);
+    let (clear,tint)=if dark{(CLEAR_DARK,TINT_DARK)}else{(CLEAR_LIGHT,TINT_LIGHT)};
+    if s>=GLASS_DEFAULT{tint+(1.0-tint)*(s-GLASS_DEFAULT)/(1.0-GLASS_DEFAULT)}else{clear+(tint-clear)*s/GLASS_DEFAULT}
+}
+
+/// The blur of the desktop behind the window at glass amount `s`, in points: none at Clear, rising (gently at first,
+/// where small radii show most) to `BLUR_MAX` at the default, then held while the tint thickens toward Matte.
+pub fn glass_blur(s:f32)->f32{
+    let x=(s/GLASS_DEFAULT).clamp(0.0,1.0);
+    BLUR_MAX*x*x.sqrt()
+}
 
 /// The active look, handed to every screen. `motion` is false when Windows asks for reduced motion (no tweens,
 /// reveals or transitions); `saver` is true on battery (ambient motion such as the aurora drift and dot parallax stops,
@@ -107,19 +129,21 @@ pub const TINT_LIGHT:f32=0.74;
 ///
 /// `clear` is how far the page sees through to the desktop: 0 is the Legacy look (an opaque painted page), 1 the Modern
 /// look (a tint over the desktop behind the window); it eases between the two when the look changes. The palette is Modern's
-/// from halfway.
+/// from halfway. `glass` is Modern's Glass slider, 0 (Clear) to 1 (Matte). `behind` is true while the blurred capture
+/// of the screen behind the window is drawn fully under the page (see `capture`): the window is then opaque.
 #[derive(Clone,Copy,Debug)]
-pub struct Theme{pub dark:bool,pub p:Palette,pub motion:bool,pub saver:bool,pub clear:f32}
+pub struct Theme{pub dark:bool,pub p:Palette,pub motion:bool,pub saver:bool,pub clear:f32,pub glass:f32,pub behind:bool}
 
 impl Theme{
     pub fn of(ctx:&egui::Context,motion:bool,saver:bool,clear:f32)->Self{
         let dark=ctx.theme()==egui::Theme::Dark;
-        Self{dark,p:Palette::of(dark,clear>=0.5),motion,saver,clear}
+        Self{dark,p:Palette::of(dark,clear>=0.5),motion,saver,clear,glass:GLASS_DEFAULT,behind:false}
     }
-    /// Any of the desktop shows through (Modern, or a change of look in progress).
-    pub fn see_through(&self)->bool{self.clear>0.0}
+    /// The desktop itself shows through the window (Modern without the blur and short of Matte, or a change of look
+    /// in progress).
+    pub fn see_through(&self)->bool{self.clear>0.0&&self.page().a()<255&&!self.behind}
     /// The page colour the backdrop paints: opaque in Legacy, the theme tint over the desktop in Modern.
-    pub fn page(&self)->Color32{page(self.dark,self.clear)}
+    pub fn page(&self)->Color32{page(self.dark,self.clear,self.glass)}
     /// Ambient motion (orb drift, parallax): only with motion allowed and not on battery.
     pub fn ambient(&self)->bool{self.motion&&!self.saver}
     /// Seconds for a hover/press tween, or zero when motion is reduced.
@@ -179,11 +203,11 @@ pub fn install_fonts(ctx:&egui::Context){
     ctx.set_fonts(fonts);
 }
 
-/// The page colour at see-through amount `clear` (0 opaque, 1 the Modern tint).
+/// The page colour at see-through amount `clear` (0 opaque, 1 the Modern tint for glass amount `glass`).
 /// The colour moves from Legacy's page colour to Modern's as the alpha moves to the tint.
-pub fn page(dark:bool,clear:f32)->Color32{
+pub fn page(dark:bool,clear:f32,glass:f32)->Color32{
     let clear=clear.clamp(0.0,1.0);
-    let (from,to,tint)=(Palette::of(dark,false).bg,Palette::of(dark,true).bg,if dark{TINT_DARK}else{TINT_LIGHT});
+    let (from,to,tint)=(Palette::of(dark,false).bg,Palette::of(dark,true).bg,glass_tint(dark,glass));
     let mix=|a:u8,b:u8|(a as f32+(b as f32-a as f32)*clear).round() as u8;
     let alpha=1.0-(1.0-tint)*clear;
     Color32::from_rgba_unmultiplied(mix(from.r(),to.r()),mix(from.g(),to.g()),mix(from.b(),to.b()),(alpha*255.0).round() as u8)
@@ -305,25 +329,27 @@ pub fn contrast(a:Color32,b:Color32)->f32{
     }
     /// The Modern look keeps the same rules with the desktop showing through: the page is the tint over the worst case
     /// behind the window (pure white under the dark theme, pure black under the light one), the aurora at its Modern
-    /// strength, and every surface built on that.
+    /// strength, and every surface built on that. It holds from the default glass setting up to Matte (blurring a
+    /// plain white or black screen leaves it white or black, so the blur gives no credit).
     #[test]fn contrast_ok_over_any_desktop(){
-        for (dark,p,worst) in [(false,Palette::MODERN_LIGHT,Color32::BLACK),(true,Palette::MODERN_DARK,Color32::WHITE)]{
+        for (dark,p,worst,glass) in [false,true].into_iter().flat_map(|dark|[GLASS_DEFAULT,0.7,0.85,1.0].map(move|g|(dark,g)))
+            .map(|(dark,g)|if dark{(true,Palette::MODERN_DARK,Color32::WHITE,g)}else{(false,Palette::MODERN_LIGHT,Color32::BLACK,g)}){
             let on=|base:Color32,layers:&[Color32]|layers.iter().fold(base,|c,l|c.blend(*l));
-            let bare=worst.blend(page(dark,1.0));
-            assert_eq!(page(dark,0.0),Palette::of(dark,false).bg,"Legacy's page is its opaque page colour");
-            let [r,g,b,_]=page(dark,1.0).to_srgba_unmultiplied();
+            let bare=worst.blend(page(dark,1.0,glass));
+            assert_eq!(page(dark,0.0,glass),Palette::of(dark,false).bg,"Legacy's page is its opaque page colour");
+            let [r,g,b,_]=page(dark,1.0,glass).to_srgba_unmultiplied();
             assert!([(r,p.bg.r()),(g,p.bg.g()),(b,p.bg.b())].iter().all(|(x,y)|(*x as i32-*y as i32).abs()<=1),"Modern's page is its own page colour, as a tint");
             let orb=bare.blend(p.orb_iris.gamma_multiply(0.5));
             let content=[bare,on(bare,&[p.panel,p.sheen]),on(orb,&[p.panel,p.sheen]),on(bare,&[p.glass]),on(orb,&[p.glass]),
                 on(bare,&[p.glass_strong]),on(bare,&[p.tint]),on(bare,&[p.tint_hover]),on(bare,&[p.panel,p.tint])];
             for bg in content{
                 for (name,fg) in [("ink",p.ink),("muted",p.muted),("quiet",p.quiet),("accent",p.accent),("positive",p.positive),("negative",p.negative),("warning",p.warning)]{
-                    assert!(contrast(fg,bg)>=4.5,"dark {dark}: {name} on {bg:?}: {:.2}",contrast(fg,bg));
+                    assert!(contrast(fg,bg)>=4.5,"dark {dark} glass {glass}: {name} on {bg:?}: {:.2}",contrast(fg,bg));
                 }
             }
-            for (name,fg) in [("ink",p.ink),("muted",p.muted)]{assert!(contrast(fg,orb)>=4.5,"dark {dark}: {name} on the aurora: {:.2}",contrast(fg,orb));}
+            for (name,fg) in [("ink",p.ink),("muted",p.muted)]{assert!(contrast(fg,orb)>=4.5,"dark {dark} glass {glass}: {name} on the aurora: {:.2}",contrast(fg,orb));}
             for bg in [on(bare,&[p.tint,p.seg_checked]),on(bare,&[p.panel,p.chip_on]),on(bare,&[p.tint,p.lens]),on(orb,&[p.tint,p.lens])]{
-                assert!(contrast(p.ink,bg)>=4.5,"dark {dark}: ink on {bg:?}: {:.2}",contrast(p.ink,bg));
+                assert!(contrast(p.ink,bg)>=4.5,"dark {dark} glass {glass}: ink on {bg:?}: {:.2}",contrast(p.ink,bg));
             }
         }
     }
@@ -344,9 +370,34 @@ pub fn contrast(a:Color32,b:Color32)->f32{
     /// The look eases: the page's alpha moves monotonically from opaque to the tint.
     #[test]fn page_eases_from_opaque_to_the_tint(){
         for dark in [false,true]{
-            let alphas:Vec<u8>=(0..=10).map(|k|page(dark,k as f32/10.0).a()).collect();
-            assert_eq!(alphas[0],255);assert!(alphas.windows(2).all(|w|w[1]<=w[0]));
-            assert_eq!(alphas[10],((if dark{TINT_DARK}else{TINT_LIGHT})*255.0).round() as u8);
+            for glass in [0.0,GLASS_DEFAULT,1.0]{
+                let alphas:Vec<u8>=(0..=10).map(|k|page(dark,k as f32/10.0,glass).a()).collect();
+                assert_eq!(alphas[0],255);assert!(alphas.windows(2).all(|w|w[1]<=w[0]));
+                assert_eq!(alphas[10],(glass_tint(dark,glass)*255.0).round() as u8);
+            }
+            assert_eq!(page(dark,1.0,GLASS_DEFAULT).a(),((if dark{TINT_DARK}else{TINT_LIGHT})*255.0).round() as u8);
         }
+    }
+    /// The Glass slider (owner, 16 Dec): Clear, through Blur, to Matte, at any percentage. The tint never thins as the
+    /// slider rises and has no jumps; the blur grows to its maximum at the default and holds there.
+    #[test]fn glass_runs_from_clear_through_blur_to_matte(){
+        for dark in [false,true]{
+            let tint=|s:f32|glass_tint(dark,s);
+            assert_eq!(tint(0.0),if dark{CLEAR_DARK}else{CLEAR_LIGHT});
+            assert_eq!(tint(GLASS_DEFAULT),if dark{TINT_DARK}else{TINT_LIGHT});
+            assert_eq!(tint(1.0),1.0);
+            assert_eq!((tint(-1.0),tint(2.0)),(tint(0.0),1.0),"out of range clamps");
+            let steps:Vec<f32>=(0..=1000).map(|k|tint(k as f32/1000.0)).collect();
+            assert!(steps.windows(2).all(|w|w[1]>=w[0]&&w[1]-w[0]<0.002),"monotonic and continuous");
+        }
+        assert_eq!(glass_blur(0.0),0.0);
+        assert_eq!((glass_blur(GLASS_DEFAULT),glass_blur(0.8),glass_blur(1.0)),(BLUR_MAX,BLUR_MAX,BLUR_MAX));
+        let steps:Vec<f32>=(0..=1000).map(|k|glass_blur(k as f32/1000.0)).collect();
+        assert!(steps.windows(2).all(|w|w[1]>=w[0]&&w[1]-w[0]<0.1),"monotonic and continuous");
+        // Matte shows nothing through; Clear and the default do.
+        let t=|clear:f32,glass:f32|Theme{dark:true,p:Palette::MODERN_DARK,motion:true,saver:false,clear,glass,behind:false};
+        assert!(!t(1.0,1.0).see_through());assert!(t(1.0,0.0).see_through());assert!(t(1.0,GLASS_DEFAULT).see_through());
+        assert!(!t(0.0,GLASS_DEFAULT).see_through(),"Legacy");
+        assert!(!Theme{behind:true,..t(1.0,GLASS_DEFAULT)}.see_through(),"the blurred capture makes the window opaque");
     }
 }

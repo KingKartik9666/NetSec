@@ -2100,6 +2100,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "ureq",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

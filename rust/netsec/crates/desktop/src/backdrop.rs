@@ -187,7 +187,7 @@ fn disc(mesh:&mut Mesh,c:Pos2,r:f32,color:Color32,feather:f32){
     /// pointer rebuilds it.
     #[test]fn an_unchanged_dot_field_is_reused(){
         let ctx=egui::Context::default();
-        let t=Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear:0.0};
+        let t=Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear:0.0,glass:crate::prefs::GLASS_DEFAULT,behind:false};
         let mut b=Backdrop::default();
         let mut run=|time:f64,scroll:f32|->std::sync::Arc<Mesh>{
             let raw=egui::RawInput{time:Some(time),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(800.0,600.0))),..Default::default()};
@@ -203,8 +203,8 @@ fn disc(mesh:&mut Mesh,c:Pos2,r:f32,color:Color32,feather:f32){
     /// Switching looks fades the dot field over the first half of the ease (Modern has none) instead of cutting it.
     #[test]fn dots_fade_out_as_the_window_turns_see_through(){
         let ctx=egui::Context::default();
-        let mut peak=|clear:f32|->u8{
-            let t=Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear};
+        let peak=|clear:f32|->u8{
+            let t=Theme{dark:false,p:crate::theme::Palette::LIGHT,motion:true,saver:false,clear,glass:crate::prefs::GLASS_DEFAULT,behind:false};
             let mut b=Backdrop::default();
             let raw=egui::RawInput{time:Some(0.0),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(800.0,600.0))),..Default::default()};
             ctx.run_ui(raw,|ui|{let f=b.begin(ui.ctx(),&t,false,0.0);b.end(ui.ctx(),&t,f);}).drop_without_applying_deltas();

@@ -53,6 +53,10 @@ pub struct Cx<'a>{
     /// The saved window look, and why Modern cannot be shown here (`None` when it can).
     pub look:&'a mut prefs::Look,
     pub look_blocker:Option<&'static str>,
+    /// Modern's Glass slider, 0 (Clear) to 1 (Matte); the page that changes it also saves it.
+    pub glass:&'a mut f32,
+    /// Why Modern's blur is off this session (the slider then sets the tint only).
+    pub blur_failure:Option<&'a str>,
     pub pack:Option<&'a LanguagePack>,
 }
 

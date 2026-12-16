@@ -4,6 +4,7 @@ mod app;
 mod backdrop;
 mod boot;
 mod bridge;
+mod capture;
 mod chrome;
 #[cfg(debug_assertions)]mod devshots;
 #[cfg(test)]mod e2e;
