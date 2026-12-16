@@ -9,6 +9,44 @@ const GAP:f32=26.0;
 const REACH:f32=160.0;
 const BASE_R:f32=0.95;
 const PEAK_R:f32=3.6;
+/// The longest gap between frames while the orbs drift (see `next_drift_frame`); a longer gap is a pause.
+const DRIFT_MAX_GAP:f64=0.5;
+
+/// The three aurora orbs (web `.ambient`): centre, radius and colour. `clock`: seconds of drift, or `None` at rest.
+fn orbs(screen:Rect,p:crate::theme::Palette,clock:Option<f64>)->[(Pos2,f32,Color32);3]{
+    let (w,h)=(screen.width(),screen.height());let (vw,vh,vmax)=(w/100.0,h/100.0,w.max(h)/100.0);
+    // (rest centre, radius, colour, drift translate, drift scale, period)
+    [
+        (Pos2::new(w-16.0*vmax,4.0*vmax),28.06*vmax,p.orb_iris,Vec2::new(-14.0*vw,18.0*vh),1.12,52.0),
+        (Pos2::new(12.0*vmax,h+2.0*vmax),28.96*vmax,p.orb_teal,Vec2::new(22.0*vw,-16.0*vh),0.92,64.0),
+        (Pos2::new(36.0*vw+23.0*vmax,34.0*vh+23.0*vmax),19.52*vmax,p.orb_violet,Vec2::new(-26.0*vw,-10.0*vh),1.18,70.0),
+    ].map(|(rest,radius,color,travel,scale,period):(Pos2,f32,Color32,Vec2,f32,f64)|{
+        let e=clock.map_or(0.0,|clock|{
+            let u=(clock%(2.0*period))/period;let p=if u<1.0{u}else{2.0-u};
+            motion::bezier(0.42,0.0,0.58,1.0,p as f32)
+        });
+        (screen.min+rest.to_vec2()+travel*e,radius*(1.0+(scale-1.0)*e),color)
+    })
+}
+
+/// How far the orbs move, in points, from drift time `a` to `b`: the largest shift of a centre plus its rim.
+fn orb_shift(screen:Rect,a:f64,b:f64)->f32{
+    let p=crate::theme::Palette::LIGHT;
+    orbs(screen,p,Some(a)).iter().zip(&orbs(screen,p,Some(b))).map(|((c0,r0,_),(c1,r1,_))|(*c1-*c0).length()+(r1-r0).abs()).fold(0.0,f32::max)
+}
+
+/// How far an orb may move between two frames, in physical pixels. An orb is a linear gradient from at most 30 %
+/// colour to nothing over at least 400 pixels, so a 2-pixel step changes each pixel by under a third of one 8-bit
+/// colour level: below what the screen can show as a step.
+const DRIFT_STEP:f32=2.0;
+
+/// How long until some orb has moved `DRIFT_STEP` physical pixels from where it is at `clock` (its speed measured over
+/// the next tenth of a second): between a 30th of a second and `DRIFT_MAX_GAP`.
+fn next_drift_frame(screen:Rect,clock:f64,ppp:f32)->std::time::Duration{
+    const AHEAD:f64=0.1;
+    let speed=(orb_shift(screen,clock,clock+AHEAD)*ppp) as f64/AHEAD;
+    std::time::Duration::from_secs_f64(if speed>0.0{(DRIFT_STEP as f64/speed).clamp(1.0/30.0,DRIFT_MAX_GAP)}else{DRIFT_MAX_GAP})
+}
 
 #[derive(Default)]
 pub struct Backdrop{
@@ -32,29 +70,23 @@ impl Backdrop{
     /// Paints the colour and the orbs, and reserves the dot slot. `home`: the orbs drift only on Home.
     pub fn begin(&mut self,ctx:&egui::Context,t:&Theme,home:bool,scroll:f32)->Frame{
         let now=ctx.input(|i|i.time);
-        let dt=self.last.map_or(0.0,|l|(now-l).clamp(0.0,0.05));self.last=Some(now);
+        // While drifting a frame comes at least every DRIFT_MAX_GAP, so a longer gap is a pause (focus left, another
+        // page): the orbs carry on from where they were instead of jumping.
+        let dt=self.last.map_or(0.0,|l|(now-l).clamp(0.0,DRIFT_MAX_GAP));self.last=Some(now);
         let focused=ctx.input(|i|i.viewport().focused.unwrap_or(true)&&!i.viewport().minimized.unwrap_or(false));
         let drifting=home&&focused&&t.ambient();
-        if drifting{self.clock+=dt;ctx.request_repaint_after(std::time::Duration::from_millis(33));}
+        if drifting{
+            self.clock+=dt;
+            // The orbs move a few points a second, so the next frame is due when one of them has moved one physical
+            // pixel (their gradients, hundreds of pixels wide, change by a fraction of a colour level per pixel), not
+            // 30 times a second. Anything else that repaints sooner simply comes first.
+            ctx.request_repaint_after(next_drift_frame(ctx.content_rect(),self.clock,ctx.pixels_per_point()));
+        }
         let painter=ctx.layer_painter(LayerId::background());
         let screen=ctx.content_rect();
         // Legacy: the opaque page; Modern: the tint over the desktop behind the window.
         painter.rect_filled(screen,0.0,t.page());
-        let (w,h)=(screen.width(),screen.height());let (vw,vh,vmax)=(w/100.0,h/100.0,w.max(h)/100.0);
-        // (rest centre, radius, colour, drift translate, drift scale, period)
-        let orbs=[
-            (Pos2::new(w-16.0*vmax,4.0*vmax),28.06*vmax,t.p.orb_iris,Vec2::new(-14.0*vw,18.0*vh),1.12,52.0),
-            (Pos2::new(12.0*vmax,h+2.0*vmax),28.96*vmax,t.p.orb_teal,Vec2::new(22.0*vw,-16.0*vh),0.92,64.0),
-            (Pos2::new(36.0*vw+23.0*vmax,34.0*vh+23.0*vmax),19.52*vmax,t.p.orb_violet,Vec2::new(-26.0*vw,-10.0*vh),1.18,70.0),
-        ];
-        for (rest,radius,color,travel,scale,period) in orbs{
-            let e=if t.ambient(){
-                let u=(self.clock%(2.0*period))/period;let p=if u<1.0{u}else{2.0-u};
-                motion::bezier(0.42,0.0,0.58,1.0,p as f32)
-            }else{0.0};
-            let center=screen.min+rest.to_vec2()+travel*e;
-            painter.add(radial(center,radius*(1.0+(scale-1.0)*e),color));
-        }
+        for (center,radius,color) in orbs(screen,t.p,t.ambient().then_some(self.clock)){painter.add(radial(center,radius,color));}
         let drift=if t.ambient(){(scroll*0.22)%GAP}else{0.0};
         Frame{dots:painter.add(Shape::Noop),drift}
     }
@@ -214,6 +246,20 @@ fn disc(mesh:&mut Mesh,c:Pos2,r:f32,color:Color32,feather:f32){
         assert!(none>0,"Legacy shows dots");
         assert!(quarter>0&&quarter<none,"a quarter of the way the dots are fainter: {quarter} vs {none}");
         assert_eq!(half,0,"half way the dots are gone");
+    }
+    /// The drift asks for a frame once an orb has moved about `DRIFT_STEP` physical pixels: a few times a second for a
+    /// 1480-point window (the orbs cross a few hundred points in a minute), never faster than 30 fps, never slower than 2.
+    #[test]fn the_drift_repaints_per_pixel_moved_not_per_tick(){
+        let screen=Rect::from_min_size(Pos2::ZERO,egui::vec2(1480.0,980.0));
+        let clocks=(0..1400).map(|k|k as f64*0.1);
+        let gaps:Vec<(f64,f64)>=clocks.map(|c|(c,next_drift_frame(screen,c,1.5).as_secs_f64())).collect();
+        assert!(gaps.iter().all(|(_,g)|(1.0/30.0-1e-9..=DRIFT_MAX_GAP+1e-9).contains(g)),"gaps stay in range");
+        let mean=gaps.iter().map(|(_,g)|g).sum::<f64>()/gaps.len() as f64;
+        assert!(mean>0.1,"on average far fewer than 30 frames a second: mean gap {mean:.3} s");
+        for (clock,gap) in gaps{
+            let moved=orb_shift(screen,clock,clock+gap)*1.5;
+            assert!(moved<DRIFT_STEP*1.3||gap<=1.0/30.0+1e-9,"clock {clock}: an orb moved {moved:.2} px in one {gap:.3} s gap");
+        }
     }
     #[test]fn dots_keep_their_ink_between_pixels(){
         // A drifting dot must not twinkle: its ink stays within 8 % wherever it falls between pixels, and close to

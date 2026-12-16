@@ -41,3 +41,8 @@ evaluation/test_sync_delivery.py
 framework/detection/trained_xgboost.py
 framework/data/research_data.py
 evaluation/test_research_data.py
+
+# epaint and egui-wgpu 0.38.0 with NetSec performance patches (17 Dec 2026), used through [patch.crates-io] in
+# rust/netsec/Cargo.toml. Source, license texts and NETSEC_PATCH.md only; reviewed: no binaries or data.
+rust/netsec/vendor/epaint/
+rust/netsec/vendor/egui-wgpu/

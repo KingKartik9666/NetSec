@@ -182,6 +182,9 @@ impl Behind{
         if let Some(shot)=shot.filter(|s|s.epoch==self.epoch){
             self.monitor=shot.monitor;
             match &mut self.texture{
+                // Same size: write into the texture egui-wgpu already holds (a full `set` makes a new texture, view and
+                // bind group every shot). egui-wgpu reuses the bind group when the options are unchanged.
+                Some(texture) if texture.resolution()==shot.image.resolution()=>texture.set_partial([0,0],shot.image,egui::TextureOptions::LINEAR),
                 Some(texture)=>texture.set(shot.image,egui::TextureOptions::LINEAR),
                 None=>self.texture=Some(ctx.load_texture("netsec-behind",shot.image,egui::TextureOptions::LINEAR)),
             }
@@ -265,7 +268,7 @@ mod worker{
     };
 
     /// A running capture of one monitor (at its desktop rectangle when started), begun under exclusion `epoch`.
-    struct Live{monitor:HMONITOR,rect:[i32;4],epoch:u32,pool:Direct3D11CaptureFramePool,session:GraphicsCaptureSession,size:SizeInt32}
+    struct Live{monitor:HMONITOR,rect:[i32;4],epoch:u32,pool:Direct3D11CaptureFramePool,session:GraphicsCaptureSession,size:SizeInt32,interval:Duration}
     impl Drop for Live{fn drop(&mut self){let _=self.session.Close();let _=self.pool.Close();}}
 
     /// The last frame with its mip chain, and one CPU-readable texture per level read so far.
@@ -287,12 +290,18 @@ mod worker{
         let (mut fresh,mut done):(bool,Option<f32>)=(false,None);
         // When the next read may happen, and the buffers each read reuses.
         let (mut next_read,mut scratch)=(Instant::now(),Vec::new());
+        // The level and pixels of the last image blurred and handed over. Windows composes a new frame of the monitor
+        // whenever anything on it changes, NetSec's own (excluded) window included, so every repaint brought a new
+        // capture, a new blur, a texture upload and another repaint, about 30 times a second with nothing behind the
+        // window moving. A frame whose pixels match the last one changes nothing and is dropped here.
+        let mut last:Option<(u32,Vec<u8>)>=None;
         loop{
             let want={
                 let mut state=shared.state.lock().expect("capture state");
                 // Paused: drop the capture and sleep until something changes.
                 if !state.want.is_some_and(|w|w.run||w.quit){
-                    (live,chain,done)=(None,Chain::default(),None);
+                    // The CPU buffers go too: at a light blur each holds a full-size frame (up to 8 MB at 1080p).
+                    (live,chain,done,last,scratch)=(None,Chain::default(),None,None,Vec::new());
                     while !state.want.is_some_and(|w|w.run||w.quit){state=shared.wake.wait(state).expect("capture state");}
                 }
                 state.want.expect("a request")
@@ -311,6 +320,11 @@ mod worker{
                 live=Some(start(&direct,monitor,rect,want.epoch)?);
             }
             let live=live.as_mut().expect("a capture");
+            // Windows renders capture frames no faster than the reads use them (33 ms focused, 66 ms behind other
+            // windows, 100 ms on battery); best effort, as when the session starts.
+            if live.interval!=want.every{
+                let _=live.session.SetMinUpdateInterval(TimeSpan{Duration:(want.every.as_nanos()/100).min(i64::MAX as u128) as i64});live.interval=want.every;
+            }
             let mut newest=None;
             loop{
                 match live.pool.TryGetNextFrame(){
@@ -335,10 +349,18 @@ mod worker{
             if due&&now>=next_read{
                 let (level,rest)=level_for(want.sigma,chain.levels,lowest_level(chain.size,want.max_side));
                 let mut image=chain.read(&device,&context,level)?;
-                let [w,h]=image.resolution();
-                blur(image.as_raw_mut(),w,h,rest,&mut scratch);
-                if let Ok(mut state)=shared.state.lock(){state.shot=Some(Shot{image,monitor:live.rect,epoch:live.epoch});}
-                ctx.request_repaint();
+                let same=done.is_some_and(|d|(d-want.sigma).abs()<=0.25)&&last.as_ref().is_some_and(|(l,raw)|*l==level&&raw.as_slice()==image.as_raw());
+                if !same{
+                    match &mut last{
+                        Some((l,raw)) if raw.len()==image.as_raw().len()=>{*l=level;raw.copy_from_slice(image.as_raw());}
+                        _=>last=Some((level,image.as_raw().to_vec())),
+                    }
+                    let [w,h]=image.resolution();
+                    blur(image.as_raw_mut(),w,h,rest,&mut scratch);
+                    if let Ok(mut state)=shared.state.lock(){state.shot=Some(Shot{image,monitor:live.rect,epoch:live.epoch});}
+                    // One pass: a zero delay (`request_repaint`) makes egui run a second, identical pass after it.
+                    ctx.request_repaint_after(Duration::from_millis(1));
+                }
                 (fresh,done)=(false,Some(want.sigma));
                 // Reads keep to the asked rate even while the slider moves (every move changes the request); full-size
                 // work, for a light blur, is the costliest and never comes faster than every 66 ms.
@@ -376,7 +398,7 @@ mod worker{
         let _=session.SetIsBorderRequired(false);
         let _=session.SetMinUpdateInterval(TimeSpan{Duration:33*10_000});
         session.StartCapture()?;
-        Ok(Live{monitor,rect,epoch,pool,session,size})
+        Ok(Live{monitor,rect,epoch,pool,session,size,interval:Duration::from_millis(33)})
     }
 
     impl Chain{
@@ -404,6 +426,8 @@ mod worker{
         /// Reads one level back as an opaque image (BGRA swapped to RGBA straight into the image's own pixels).
         fn read(&mut self,device:&ID3D11Device,context:&ID3D11DeviceContext,level:u32)->Result<egui::ColorImage>{
             let (w,h)=((self.size.0>>level).max(1),(self.size.1>>level).max(1));
+            // Only the level being read keeps its staging copy; the slider rarely returns to an old level.
+            for (i,s) in self.staging.iter_mut().enumerate(){if i!=level as usize{*s=None;}}
             let slot=&mut self.staging[level as usize];
             if slot.is_none(){*slot=Some(texture(device,w,h,1,D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ.0 as u32,0)?);}
             let (Some(staging),Some(chained))=(slot.as_ref(),&self.texture) else{return Err(windows::core::Error::empty())};

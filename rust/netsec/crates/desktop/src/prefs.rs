@@ -1,7 +1,33 @@
 //! Saved interface preferences (`preferences.json`, shared with the Electron build): the theme, the window look and
 //! Modern's Glass slider.
 use serde_json::{Map,Value};
-use std::path::Path;
+use std::{path::Path,sync::{OnceLock,mpsc},time::Duration};
+
+/// Saving from the UI goes through one background thread, in the order asked: the window never waits for the disk (a
+/// write retries for up to two seconds while an indexer or antivirus holds the file), and two quick changes cannot land
+/// out of order. Without that thread the save runs at once.
+pub fn later(save:impl FnOnce()+Send+'static){
+    match queue(){Some(queue)=>{if let Err(mpsc::SendError(job))=queue.send(Job::Save(Box::new(save))){if let Job::Save(save)=job{save();}}},None=>save()}
+}
+
+/// Waits up to `limit` for the saves asked so far (on exit).
+pub fn flush(limit:Duration){
+    let Some(queue)=queue() else{return};
+    let (done,finished)=mpsc::channel();
+    if queue.send(Job::Flush(done)).is_ok(){let _=finished.recv_timeout(limit);}
+}
+
+enum Job{Save(Box<dyn FnOnce()+Send>),Flush(mpsc::Sender<()>)}
+
+fn queue()->Option<&'static mpsc::Sender<Job>>{
+    static QUEUE:OnceLock<Option<mpsc::Sender<Job>>>=OnceLock::new();
+    QUEUE.get_or_init(||{
+        let (send,receive)=mpsc::channel::<Job>();
+        std::thread::Builder::new().name("netsec-prefs".into()).spawn(move||{
+            for job in receive{match job{Job::Save(save)=>save(),Job::Flush(done)=>{let _=done.send(());}}}
+        }).ok().map(|_|send)
+    }).as_ref()
+}
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Default)]
 pub enum Theme{#[default]System,Light,Dark}

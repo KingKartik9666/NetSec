@@ -84,17 +84,27 @@ fn share(reached:f32)->f32{return 1.0-(1.0-reached)*(1.0-u.finish);}
 pub struct Resources{keep:wgpu::RenderPipeline,fade:wgpu::RenderPipeline,layout:wgpu::BindGroupLayout,sampler:wgpu::Sampler,uniforms:wgpu::Buffer}
 
 /// Creates the spread's GPU resources once, for egui's render target. Only the DirectX 12 renderer (the one Modern
-/// needs) installs them; without them the theme change falls back to the plain crossfade.
+/// needs) installs them; without them the theme change falls back to the plain crossfade. Compiling the shader and
+/// two pipelines takes tens of milliseconds, so it runs on its own thread instead of delaying the first frame.
 pub fn install(state:&egui_wgpu::RenderState){
-    let resources=Resources::new(&state.device,state.target_format);
-    state.renderer.write().callback_resources.insert(resources);
+    let (device,format,renderer)=(state.device.clone(),state.target_format,state.renderer.clone());
+    let spawned=std::thread::Builder::new().name("netsec-spread-init".into()).spawn(move||{
+        let resources=Resources::new(&device,format);renderer.write().callback_resources.insert(resources);
+    });
+    // Without a thread the theme change simply keeps the crossfade.
+    drop(spawned);
 }
 
-/// Uploads the captured frame (premultiplied, as the framebuffer holds it) with `levels` blur levels (1 for a plain
-/// crossfade). `None` when the resources were never installed or the image is empty.
-pub fn upload(state:&egui_wgpu::RenderState,image:&ColorImage,levels:usize)->Option<Old>{
+/// What putting a captured frame on the GPU needs, cloned out of the renderer (wgpu handles are cheap shared clones)
+/// so a worker thread can build the blur levels and upload them without holding the renderer's lock while the UI
+/// thread paints. Uploads written there reach the GPU with the UI thread's next submit, before anything samples them.
+pub struct Uploader{device:wgpu::Device,queue:wgpu::Queue,layout:wgpu::BindGroupLayout,sampler:wgpu::Sampler,uniforms:wgpu::Buffer}
+
+/// `None` until the resources are installed (see `install`).
+pub fn uploader(state:&egui_wgpu::RenderState)->Option<Uploader>{
     let renderer=state.renderer.read();
-    renderer.callback_resources.get::<Resources>()?.upload(&state.device,&state.queue,image,levels)
+    let r=renderer.callback_resources.get::<Resources>()?;
+    Some(Uploader{device:state.device.clone(),queue:state.queue.clone(),layout:r.layout.clone(),sampler:r.sampler.clone(),uniforms:r.uniforms.clone()})
 }
 
 impl Resources{
@@ -125,7 +135,24 @@ impl Resources{
             layout}
     }
 
-    fn upload(&self,device:&wgpu::Device,queue:&wgpu::Queue,image:&ColorImage,levels:usize)->Option<Old>{
+    fn write(&self,queue:&wgpu::Queue,uniforms:&[f32;8]){
+        let mut bytes=[0u8;UNIFORM_BYTES as usize];
+        for (chunk,v) in bytes.chunks_exact_mut(4).zip(uniforms){chunk.copy_from_slice(&v.to_le_bytes());}
+        queue.write_buffer(&self.uniforms,0,&bytes);
+    }
+
+    fn draw(&self,pass:&mut wgpu::RenderPass<'_>,old:&Old){
+        pass.set_bind_group(0,&*old.bind_group,&[]);
+        pass.set_pipeline(&self.keep);pass.draw(0..3,0..1);
+        pass.set_pipeline(&self.fade);pass.draw(0..3,0..1);
+    }
+}
+
+impl Uploader{
+    /// Uploads the captured frame (premultiplied, as the framebuffer holds it) with `levels` blur levels (1 for a plain
+    /// crossfade). `None` when the image is empty.
+    pub fn upload(&self,image:&ColorImage,levels:usize)->Option<Old>{
+        let Uploader{device,queue,..}=self;
         let (w,h)=(image.width(),image.height());
         if w==0||h==0{return None;}
         let levels=levels.clamp(1,LEVELS);
@@ -147,18 +174,6 @@ impl Resources{
             wgpu::BindGroupEntry{binding:2,resource:self.uniforms.as_entire_binding()},
         ]});
         Some(Old{bind_group:Arc::new(bind_group),size:[w as u32,h as u32],levels:1+chain.len() as u32})
-    }
-
-    fn write(&self,queue:&wgpu::Queue,uniforms:&[f32;8]){
-        let mut bytes=[0u8;UNIFORM_BYTES as usize];
-        for (chunk,v) in bytes.chunks_exact_mut(4).zip(uniforms){chunk.copy_from_slice(&v.to_le_bytes());}
-        queue.write_buffer(&self.uniforms,0,&bytes);
-    }
-
-    fn draw(&self,pass:&mut wgpu::RenderPass<'_>,old:&Old){
-        pass.set_bind_group(0,&*old.bind_group,&[]);
-        pass.set_pipeline(&self.keep);pass.draw(0..3,0..1);
-        pass.set_pipeline(&self.fade);pass.draw(0..3,0..1);
     }
 }
 
@@ -378,7 +393,8 @@ mod tests{
         let old_pixels:Vec<egui::Color32>=(0..h).flat_map(|y|(0..w).map(move|x|egui::Color32::from_rgba_premultiplied((x*3) as u8,(y*4) as u8,90,200))).collect();
         let old_image=ColorImage::new([w as usize,h as usize],old_pixels.clone());
         let new=[30u8,160,220,240];
-        let old=resources.upload(&device,&queue,&old_image,1).expect("upload");
+        let uploader=Uploader{device:device.clone(),queue:queue.clone(),layout:resources.layout.clone(),sampler:resources.sampler.clone(),uniforms:resources.uniforms.clone()};
+        let old=uploader.upload(&old_image,1).expect("upload");
         let target=device.create_texture(&wgpu::TextureDescriptor{label:None,size:wgpu::Extent3d{width:w,height:h,depth_or_array_layers:1},mip_level_count:1,sample_count:1,
             dimension:wgpu::TextureDimension::D2,format,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,view_formats:&[]});
         let view=target.create_view(&wgpu::TextureViewDescriptor::default());

@@ -113,7 +113,7 @@ async fn chat_events(State(state):State<Server>,Path(id):Path<String>)->Result<R
 async fn chat_reset(State(state):State<Server>,body:Result<Json<ChatReset>,JsonRejection>)->Result<Json<Value>,ApiError>{Ok(Json(service::chat_reset(&state.app,payload(body)?)?))}
 
 pub async fn serve(root:PathBuf,port:u16,parent_stdin:bool,browser:bool)->Result<(),String>{
-    let app=Application::load(root)?;let listener=tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|e|e.to_string())?;
+    let app=Application::load(root)?;app.llm.verify_soon();let listener=tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|e|e.to_string())?;
     let port=listener.local_addr().map_err(|e|e.to_string())?.port();
     let token=if let Ok(token)=std::env::var("IMDAI_SESSION_TOKEN"){
         if token.len()!=64||!token.bytes().all(|v|v.is_ascii_hexdigit()){return Err("Desktop session token must be 64 hexadecimal characters".into());}token

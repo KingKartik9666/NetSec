@@ -42,6 +42,8 @@ const WAVE_FADE:f64=0.2;
 const MODERN_THEME_FADE:f64=0.25;
 /// The boot column's diffusion as it leaves, in points.
 const ARRIVE_DIFFUSE:f32=6.0;
+/// When the language pack's hash pass starts, counted from the runtime hand-off: after ARRIVE_HOLD+ARRIVE_OUT+ARRIVE_DELAY+ARRIVE_IN (2.05 s) and a margin.
+const VERIFY_AFTER:Duration=Duration::from_secs(3);
 /// A change of look eases the page between opaque and the Modern tint over this long.
 const LOOK_EASE:f32=0.35;
 
@@ -60,10 +62,13 @@ fn shot_slot(ctx:&egui::Context)->ShotSlot{
 fn wave_swallows(event:&egui::Event,below:f32)->bool{
     matches!(event,egui::Event::PointerButton{pos,pressed:true,..} if pos.y>=below)
 }
-struct PendingTheme{preference:prefs::Theme,origin:Pos2,shot:ShotSlot,asked:f64}
+struct PendingTheme{preference:prefs::Theme,origin:Pos2,shot:ShotSlot,asked:f64,work:Option<std::thread::JoinHandle<Prepared>>}
+/// The captured old frame, made ready off the UI thread: on the GPU with its blur levels (Modern's spread), or as an
+/// image for egui (the crossfade, the tint taken out where the frame sees through).
+enum Prepared{Spread(crate::spread::Old),Native(crate::native_texture::Texture),Image(egui::ColorImage)}
 struct Wave{old:OldFrame,origin:Pos2,started:f64}
 /// The frame before the theme change: a texture under Legacy's circle, or on the GPU for Modern's spread.
-enum OldFrame{Texture(egui::TextureHandle),Spread(Spreading)}
+enum OldFrame{Texture(Level),Spread(Spreading)}
 /// Modern's spread, fixed when it starts: its length, whether it moves (a spread) or only fades, the old frame's
 /// blur, what the live frame looked like (scroll, zoom, window position), and when an early finish began.
 struct Spreading{old:crate::spread::Old,length:f64,moving:bool,sigma:f32,scroll:f32,ppp:f32,window:Option<Pos2>,finish:Option<f64>}
@@ -81,10 +86,22 @@ fn interrupts_spread(event:&egui::Event)->bool{
 }
 fn window_position(ctx:&egui::Context)->Option<Pos2>{ctx.input(|i|i.viewport().outer_rect.map(|r|r.min))}
 /// `after_spread`: asked during Modern's spread, so the capture waits until the spread has finished.
-struct PendingPage{go:Go,shot:Option<ShotSlot>,asked:f64,after_spread:bool}
+struct PendingPage{go:Go,shot:Option<ShotSlot>,asked:f64,after_spread:bool,work:Option<PageWork>}
+/// The outgoing page being prepared off the UI thread: the tint removal and the blur pyramid cost several
+/// milliseconds on a full frame, which, landing with the new page's first layout, dropped a frame or two at 144 Hz.
+/// The page changes on the first frame after it finishes (the current page stays live until then).
+struct PageWork{job:std::thread::JoinHandle<PageOut>,fade:bool,cap:Option<f32>}
+/// The prepared outgoing page: where it sits and its pyramid levels, each with the texture coordinate where the region
+/// ends. The worker uploads the levels itself when it can (see `native_texture`); otherwise egui uploads the images.
+struct PageOut{rect:egui::Rect,levels:Vec<(Level,egui::Vec2)>}
+enum Level{Native(crate::native_texture::Texture),Image(egui::ColorImage),Managed(egui::TextureHandle)}
+impl Level{
+    /// The texture to draw; images become managed textures when the page changes.
+    fn id(&self)->egui::TextureId{match self{Level::Native(t)=>t.id(),Level::Managed(t)=>t.id(),Level::Image(_)=>egui::TextureId::default()}}
+}
 /// The frozen outgoing page: the screenshot region below the header (`crop`), as a blur pyramid (full resolution
 /// first, each with the texture coordinate where the region ends). It never moves.
-struct Outgoing{levels:Vec<(egui::TextureHandle,egui::Vec2)>,crop:egui::Rect,started:f64,
+struct Outgoing{levels:Vec<(Level,egui::Vec2)>,crop:egui::Rect,started:f64,
     /// Reduced motion: a plain 160 ms fade, no diffusion.
     fade:bool,
     /// Taken over Modern's blurred capture (the frame holds the blurred desktop): the page diffuses no further than the
@@ -128,6 +145,7 @@ pub struct NetSecApp{
 
 impl NetSecApp{
     pub fn new(cc:&eframe::CreationContext<'_>,usage:Usage)->Self{
+        crate::trace::mark(&format!("renderer ready on {}, app setup begins",cc.wgpu_render_state.as_ref().map_or("no adapter".into(),|s|{let a=s.adapter.get_info();format!("{} ({:?}, {:?})",a.name,a.backend,a.device_type)})));
         let ctx=cc.egui_ctx.clone();
         theme::install_fonts(&ctx);
         // Chromium's wheel distance: 100 points per notch at Windows' default 3 lines (egui's native default is 40).
@@ -161,6 +179,7 @@ impl NetSecApp{
         platform::style_window(cc,theme::resolves_dark(&ctx,preference));
         platform::watch_moves(cc,&ctx);
         app.start_boot(&ctx);
+        crate::trace::mark("app setup done");
         app
     }
 
@@ -172,43 +191,62 @@ impl NetSecApp{
             // Legacy's wave ends at once (its ring would freeze into the capture). Modern's spread keeps painting, so the
             // capture holds exactly the mix on screen and the next spread starts from it.
             if !self.wave.as_ref().is_some_and(Wave::spreads){self.wave=None;}
-            self.pending_theme=Some(PendingTheme{preference,origin,shot:shot_slot(ctx),asked:ctx.input(|i|i.time)});
+            self.pending_theme=Some(PendingTheme{preference,origin,shot:shot_slot(ctx),asked:ctx.input(|i|i.time),work:None});
         }else{self.apply_theme(ctx,preference);}
     }
 
     fn apply_theme(&mut self,ctx:&egui::Context,preference:prefs::Theme){
-        self.preference=preference;theme::apply(ctx,preference,self.styled_modern);let _=prefs::save(&self.data,preference);self.restyle=true;
+        self.preference=preference;theme::apply(ctx,preference,self.styled_modern);self.restyle=true;
+        let data=self.data.clone();prefs::later(move||{let _=prefs::save(&data,preference);});
     }
 
     /// Starts the wave once the captured frame arrives (or switches plainly if it never does).
     fn advance_theme(&mut self,ctx:&egui::Context,render:Option<&eframe::egui_wgpu::RenderState>){
-        let Some(pending)=&self.pending_theme else{return};
+        if self.pending_theme.is_none(){return;}
         let now=ctx.input(|i|i.time);
-        let image=pending.shot.lock().expect("theme shot").take();
-        if let Some(image)=image{
-            let pending=self.pending_theme.take().expect("pending theme");
-            // See-through: the frame holds the old theme's tint over the desktop, and the new page paints its own tint
-            // under the crossfade; take the old tint out so the two do not stack into a darker frame.
-            // Modern mixes the frames exactly on the GPU, tint and all, so its frame goes up untouched.
-            let t=self.theme(ctx);let moving=t.moves();
+        let t=self.theme(ctx);let moving=t.moves();
+        let Some(pending)=&mut self.pending_theme else{return};
+        if pending.work.is_none(){
+            let Some(image)=pending.shot.lock().expect("theme shot").take() else{
+                if now-pending.asked>0.5{let preference=pending.preference;self.pending_theme=None;self.apply_theme(ctx,preference);}else{ctx.request_repaint();}
+                return;
+            };
+            // The blur levels (or the untinted copy) take a few milliseconds: a worker makes them while the frame holds
+            // still, so the change starts on time. Modern mixes the frames exactly on the GPU, tint and all, so its frame
+            // goes up untouched; see-through, the crossfade's frame holds the old theme's tint over the desktop, and the
+            // new page paints its own tint under it: the old tint comes out so the two do not stack into a darker frame.
+            let uploader=if self.styled_modern&&self.spread{render.and_then(crate::spread::uploader)}else{None};
+            let native=render.map(crate::native_texture::Uploader::new);
             let levels=if moving{crate::spread::LEVELS}else{1};
-            let spread=if self.styled_modern&&self.spread{render.and_then(|r|crate::spread::upload(r,&image,levels))}else{None};
-            let old=match spread{Some(old)=>{
+            let tint=t.see_through().then(||t.page());
+            let prepare=move||match uploader.and_then(|u|u.upload(&image,levels)){
+                Some(old)=>Prepared::Spread(old),
+                None=>{
+                    let mut image=Arc::unwrap_or_clone(image);if let Some(tint)=tint{motion::remove_tint(&mut image,tint);}
+                    match native.and_then(|u|u.upload(&image,"netsec-theme-wave")){Some(texture)=>Prepared::Native(texture),None=>Prepared::Image(image)}
+                }
+            };
+            match std::thread::Builder::new().name("netsec-theme-old".into()).spawn(prepare){
+                Ok(job)=>{pending.work=Some(job);ctx.request_repaint();return;}
+                // No thread: the old theme switches plainly.
+                Err(_)=>{let preference=pending.preference;self.pending_theme=None;self.apply_theme(ctx,preference);return;}
+            }
+        }
+        if pending.work.as_ref().is_some_and(|w|!w.is_finished()){ctx.request_repaint();return;}
+        let Some(PendingTheme{preference,origin,work:Some(job),..})=self.pending_theme.take() else{return};
+        let old=match job.join(){
+            Ok(Prepared::Spread(old))=>{
                 let length=if moving{crate::spread::SPREAD}else if t.motion{MODERN_THEME_FADE}else{WAVE_FADE};
                 // Where the frame holds the blurred desktop, the old theme diffuses no further than it (as page changes do).
                 let sigma=if !moving{0.0}else if self.drawn_behind&&t.clear>=1.0{crate::spread::SIGMA.min(theme::glass_blur(t.glass))}else{crate::spread::SIGMA};
-                OldFrame::Spread(Spreading{old,length,moving,sigma,scroll:self.scroll_y,ppp:ctx.pixels_per_point(),window:window_position(ctx),finish:None})
-            },None=>{
-                let old=self.theme(ctx);
-                let mut image=Arc::unwrap_or_clone(image);
-                if old.see_through(){motion::remove_tint(&mut image,old.page());}
-                OldFrame::Texture(ctx.load_texture("netsec-theme-wave",image,egui::TextureOptions::LINEAR))
-            }};
-            self.apply_theme(ctx,pending.preference);
-            self.wave=Some(Wave{old,origin:pending.origin,started:now});
-        }else if now-pending.asked>0.5{
-            let preference=pending.preference;self.pending_theme=None;self.apply_theme(ctx,preference);
-        }else{ctx.request_repaint();}
+                Some(OldFrame::Spread(Spreading{old,length,moving,sigma,scroll:self.scroll_y,ppp:ctx.pixels_per_point(),window:window_position(ctx),finish:None}))
+            },
+            Ok(Prepared::Native(texture))=>Some(OldFrame::Texture(Level::Native(texture))),
+            Ok(Prepared::Image(image))=>Some(OldFrame::Texture(Level::Managed(ctx.load_texture("netsec-theme-wave",image,egui::TextureOptions::LINEAR)))),
+            Err(_)=>None,
+        };
+        self.apply_theme(ctx,preference);
+        if let Some(old)=old{self.wave=Some(Wave{old,origin,started:now});}
     }
 
     /// The theme wave. Legacy: inside the growing circle the new theme is live; outside, the frozen old frame; an
@@ -248,7 +286,7 @@ impl NetSecApp{
         let o=wave.origin;
         let reach=((o.x-screen.left()).max(screen.right()-o.x)).hypot((o.y-screen.top()).max(screen.bottom()-o.y));
         let radius=motion::wave(p)*(reach+48.0).ceil();
-        painter.add(motion::texture_outside_circle(texture,screen,o,radius));
+        painter.add(motion::texture_outside_circle(texture.id(),screen,o,radius));
         painter.add(motion::wave_ring(o,radius,p));
         ctx.request_repaint();
     }
@@ -268,39 +306,64 @@ impl NetSecApp{
         let now=ctx.input(|i|i.time);
         let after_spread=match &mut self.wave{Some(wave) if wave.spreads()=>{wave.finish(now);true},_=>false};
         let shot=(!after_spread).then(||shot_slot(ctx));
-        self.pending_page=Some(PendingPage{go,shot,asked:now,after_spread});
+        self.pending_page=Some(PendingPage{go,shot,asked:now,after_spread,work:None});
     }
 
     /// Completes a pending navigation once its screenshot has arrived (or after 0.3 s if it never does).
-    fn advance_page(&mut self,ctx:&egui::Context){
-        let Some(pending)=&mut self.pending_page else{return};
+    fn advance_page(&mut self,ctx:&egui::Context,render:Option<&eframe::egui_wgpu::RenderState>){
+        if self.pending_page.is_none(){return;}
         let now=ctx.input(|i|i.time);
+        let t=self.theme(ctx);let (header_bottom,drawn_behind)=(self.header_bottom,self.drawn_behind);
+        let Some(pending)=&mut self.pending_page else{return};
         if pending.after_spread{
             if !self.wave.as_ref().is_some_and(Wave::spreads){pending.after_spread=false;pending.shot=Some(shot_slot(ctx));pending.asked=now;}
             ctx.request_repaint();return;
         }
-        let image=pending.shot.as_ref().and_then(|s|s.lock().expect("page shot").take());
-        let ready=pending.shot.is_none()||image.is_some()||now-pending.asked>0.3;
-        if !ready{ctx.request_repaint();return;}
-        let go=pending.go;self.pending_page=None;
+        if pending.work.is_none(){
+            let image=pending.shot.as_ref().and_then(|s|s.lock().expect("page shot").take());
+            let ready=pending.shot.is_none()||image.is_some()||now-pending.asked>0.3;
+            if !ready{ctx.request_repaint();return;}
+            if let Some(image)=image{
+                let screen=ctx.content_rect();
+                // Diffusion (and its blur pyramid) is movement-class work: reduced motion and power saver get the plain fade.
+                let fade=!t.moves();
+                // See-through: the frame already holds the page tint, which the new page paints again under it.
+                let tint=t.see_through().then(||t.page());
+                let region=egui::Rect::from_min_max(Pos2::new(screen.left(),header_bottom),screen.max);
+                let ppp=ctx.pixels_per_point();
+                let uploader=render.map(crate::native_texture::Uploader::new);
+                // Reduced motion only fades, so it needs no blur levels.
+                let prepare=move||{
+                    let image=match tint{Some(tint)=>{let mut owned=Arc::unwrap_or_clone(image);motion::remove_tint(&mut owned,tint);Arc::new(owned)},None=>image};
+                    let pyramid=motion::blur_pyramid(&image,region,ppp,if fade{0}else{BLUR_HALVINGS});
+                    drop(image);
+                    let levels=pyramid.levels.into_iter().enumerate().map(|(k,(level,uv))|{
+                        let native=uploader.as_ref().and_then(|u|u.upload(&level,&format!("netsec-page-out-{k}")));
+                        (native.map_or(Level::Image(level),Level::Native),uv)
+                    }).collect();
+                    PageOut{rect:pyramid.rect,levels}
+                };
+                // Any part of the frame that holds the blurred capture of the desktop caps the diffusion (blurring it further
+                // would visibly change the background under the page).
+                let cap=(drawn_behind&&t.clear>=1.0).then(||theme::glass_blur(t.glass));
+                match std::thread::Builder::new().name("netsec-page-out".into()).spawn(prepare){
+                    Ok(job)=>{pending.work=Some(PageWork{job,fade,cap});ctx.request_repaint();return;}
+                    // No thread: the page changes without the outgoing snapshot, as when the capture never arrives.
+                    Err(_)=>{}
+                }
+            }
+        }else if pending.work.as_ref().is_some_and(|w|!w.job.is_finished()){ctx.request_repaint();return;}
+        let go=pending.go;let work=pending.work.take();self.pending_page=None;
         // A spread that began while the capture was on its way: its old frame must not ghost over the next page.
         if self.wave.as_ref().is_some_and(Wave::spreads){self.wave=None;}
-        if let Some(image)=image{
-            let screen=ctx.content_rect();
-            // Diffusion (and its blur pyramid) is movement-class work: reduced motion and power saver get the plain fade.
-            let t=self.theme(ctx);let fade=!t.moves();
-            // See-through: the frame already holds the page tint, which the new page paints again under it.
-            let image=if t.see_through(){let mut owned=Arc::unwrap_or_clone(image);motion::remove_tint(&mut owned,t.page());Arc::new(owned)}else{image};
-            let region=egui::Rect::from_min_max(Pos2::new(screen.left(),self.header_bottom),screen.max);
-            // Reduced motion only fades, so it needs no blur levels.
-            let pyramid=motion::blur_pyramid(&image,region,ctx.pixels_per_point(),if fade{0}else{BLUR_HALVINGS});
-            drop(image);
-            let levels=pyramid.levels.into_iter().enumerate()
-                .map(|(k,(level,uv))|(ctx.load_texture(format!("netsec-page-out-{k}"),level,egui::TextureOptions::LINEAR),uv)).collect();
-            // Any part of the frame that holds the blurred capture of the desktop caps the diffusion (blurring it further
-            // would visibly change the background under the page).
-            let cap=(self.drawn_behind&&t.clear>=1.0).then(||theme::glass_blur(t.glass));
-            self.outgoing=Some(Outgoing{levels,crop:pyramid.rect,started:now,fade,cap});
+        if let Some(PageWork{job,fade,cap})=work{
+            if let Ok(PageOut{rect,levels})=job.join(){
+                let levels=levels.into_iter().enumerate().map(|(k,(level,uv))|(match level{
+                    Level::Image(image)=>Level::Managed(ctx.load_texture(format!("netsec-page-out-{k}"),image,egui::TextureOptions::LINEAR)),
+                    level=>level,
+                },uv)).collect();
+                self.outgoing=Some(Outgoing{levels,crop:rect,started:now,fade,cap});
+            }
         }
         self.switch_page(ctx,go);
     }
@@ -311,7 +374,7 @@ impl NetSecApp{
     fn outgoing_shapes(&mut self,ctx:&egui::Context)->egui::Shape{
         let Some(out)=&self.outgoing else{return egui::Shape::Noop};
         let now=ctx.input(|i|i.time);
-        let quad=|rect:egui::Rect,(texture,uv):&(egui::TextureHandle,egui::Vec2),alpha:f32|{
+        let quad=|rect:egui::Rect,(texture,uv):&(Level,egui::Vec2),alpha:f32|{
             let mut mesh=egui::Mesh::with_texture(texture.id());
             mesh.add_rect_with_uv(rect,egui::Rect::from_min_max(Pos2::ZERO,uv.to_pos2()),Color32::WHITE.gamma_multiply(alpha));
             egui::Shape::mesh(mesh)
@@ -421,7 +484,7 @@ impl NetSecApp{
         let Some(changed)=self.glass_changed else{return};
         let (now,held)=ctx.input(|i|(i.time,i.pointer.any_down()||!i.keys_down.is_empty()));
         if !held&&now-changed>=0.5{
-            let _=prefs::save_glass(&self.data,self.glass);self.glass_changed=None;
+            let (data,glass)=(self.data.clone(),self.glass);prefs::later(move||{let _=prefs::save_glass(&data,glass);});self.glass_changed=None;
         }else{ctx.request_repaint_after(Duration::from_millis(500));}
     }
 
@@ -507,12 +570,15 @@ impl eframe::App for NetSecApp{
         self.handle_close(&ctx);
         self.save_glass_when_settled(&ctx);
         self.advance_theme(&ctx,frame.wgpu_render_state());
-        self.advance_page(&ctx);
+        self.advance_page(&ctx,frame.wgpu_render_state());
         self.update_look(&ctx);
         if std::mem::take(&mut self.restyle){platform::style_window(frame,ctx.theme()==egui::Theme::Dark);}
         if self.power_checked.elapsed()>Duration::from_secs(20){self.power_saver=platform::on_battery();self.motion=platform::animations_enabled();self.power_checked=Instant::now();}
         if self.bridge.is_none(){
             if let Some(app)=self.boot.as_ref().and_then(Boot::take_ready){
+                // The language pack's 3 GB hash pass waits until the boot hand-off and first entrance are over.
+                let later=Arc::downgrade(&app);
+                let _=std::thread::Builder::new().name("netsec-verify-later".into()).spawn(move||{std::thread::sleep(VERIFY_AFTER);if let Some(app)=later.upgrade(){app.llm.verify_soon();}});
                 self.bridge=Some(Bridge::new(app,self.rt.clone()));self.refresh_catalog(&ctx);
             }
         }
@@ -525,6 +591,7 @@ impl eframe::App for NetSecApp{
         let booted=self.bridge.is_some()&&self.boot.as_ref().is_none_or(|b|b.view().phase==Phase::Ready);
         // The workspace takes over once the boot column has left (see `ARRIVE_*`).
         let ready=booted&&{let t=self.theme(&ctx);self.arrive(&ctx,&t)};
+        if ready{crate::trace::once("workspace shown");}
         #[allow(unused_mut)]let mut forced:Option<(Snapshot,bool)>=None;
         #[cfg(debug_assertions)]if ready{forced=self.stage_scene(&ctx);self.drive_perf(&ctx);self.dev_look_flip(&ctx);}
         let t=self.theme(&ctx);
@@ -552,10 +619,13 @@ impl eframe::App for NetSecApp{
             if shots.after_frame(&ctx,ready){self.shots=None;self.allow_close.store(true,Ordering::Release);crate::devshots::DevShots::finish(&ctx);}
         }
         #[cfg(debug_assertions)]if let Some(log)=&mut self.frames{log.end(&ctx,self.perf.as_ref().map_or("app",|p|p.label()));}
+        crate::trace::frame(frame.info().cpu_usage);
     }
 
     fn on_exit(&mut self){
         #[cfg(debug_assertions)]if let Some(log)=&mut self.frames{log.write();}
+        // Saves asked earlier land first (they run in order), then the slider's last position.
+        prefs::flush(Duration::from_secs(2));
         if self.glass_changed.take().is_some(){let _=prefs::save_glass(&self.data,self.glass);}
         if let Some(pack)=&self.pack{pack.suspend(Duration::from_secs(2));}
         if let Some(bridge)=&self.bridge{netsec_runtime::service::shutdown(&bridge.app);}
@@ -719,7 +789,7 @@ impl NetSecApp{
                                     let origin=ctx.input(|i|i.pointer.interact_pos()).unwrap_or(screen.center());
                                     theme_to=Some((preference,origin));
                                 }
-                                if look!=self.look{self.look=look;let _=prefs::save_look(&self.data,look);}
+                                if look!=self.look{self.look=look;let data=self.data.clone();prefs::later(move||{let _=prefs::save_look(&data,look);});}
                                 if glass!=self.glass{self.glass=glass;self.glass_changed=Some(now);ctx.request_repaint();}
                                 help=chrome::footer(ui,t);
                             });
@@ -780,7 +850,7 @@ impl NetSecApp{
             egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{
                 // Centre the column using the height it took last frame.
                 let height_id=egui::Id::unique("netsec-boot-height");
-                let last=ui.data(|d|d.get_temp::<f32>(height_id)).unwrap_or(720.0);
+                let measured=ui.data(|d|d.get_temp::<f32>(height_id));let last=measured.unwrap_or(720.0);
                 let top=ui.min_rect().top();
                 ui.vertical_centered(|ui|{
                     ui.set_max_width(560.0);ui.add_space(((ui.available_height()-last)*0.5).clamp(20.0,220.0));
@@ -827,6 +897,9 @@ impl NetSecApp{
                     if leave>0.0{motion::diffuse_since(&ctx,layer,first_shape,if t.moves(){ARRIVE_DIFFUSE*leave}else{0.0},1.0-leave);}
                     let used=ui.cursor().top()-start;
                     ui.data_mut(|d|d.insert_temp(height_id,used));
+                    // The very first frame (the one the window opens with) only guessed the height: lay it out again
+                    // with the measured one before anything is shown, so the column does not jump on the next frame.
+                    if measured.is_none()&&(used-last).abs()>0.5{ctx.request_discard("boot column measured");}
                 });
             });
         });

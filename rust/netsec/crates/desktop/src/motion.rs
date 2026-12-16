@@ -1,6 +1,6 @@
 //! Motion primitives for the glass interface: springs, CSS-style easing curves, gradient meshes and the
 //! snapshot-based transitions (page dissolve, theme wave). Every effect has a still fallback when motion is off.
-use egui::{Color32,Id,Mesh,Pos2,Rect,Shape,TextureHandle,Ui,Vec2,emath::{GuiRounding,TSTransform},epaint::Vertex,layers::ShapeIdx};
+use egui::{Color32,Id,Mesh,Pos2,Rect,Shape,Ui,Vec2,emath::{GuiRounding,TSTransform},epaint::Vertex,layers::ShapeIdx};
 use std::sync::atomic::{AtomicU32,Ordering};
 
 /// Physical pixels per point, published by the window every frame (1.0 until then, as in tests).
@@ -386,8 +386,8 @@ fn sample(stops:&[(f32,Color32)],s:f32)->Color32{
 /// Draws `texture` over `rect` everywhere outside the circle (`center`, `radius`): the theme wave shows the old
 /// theme outside the growing circle and the new one inside it. The circle's edge fades over one physical pixel: a
 /// mesh edge has no anti-aliasing of its own, and a hard stair-stepped edge crawled as the circle grew.
-pub fn texture_outside_circle(texture:&TextureHandle,rect:Rect,center:Pos2,radius:f32)->Shape{
-    let mut mesh=Mesh::with_texture(texture.id());
+pub fn texture_outside_circle(texture:egui::TextureId,rect:Rect,center:Pos2,radius:f32)->Shape{
+    let mut mesh=Mesh::with_texture(texture);
     let feather=1.0/pixels_per_point();
     let uv=|p:Pos2|Pos2::new((p.x-rect.left())/rect.width(),(p.y-rect.top())/rect.height());
     // Rays from the centre at even angles plus one through each window corner, so the fan covers the corners.
@@ -963,7 +963,7 @@ pub fn shifted_scaled<R>(ui:&mut Ui,opacity:f32,offset:Vec2,scale:f32,add:impl F
         let ctx=egui::Context::default();
         let texture=ctx.load_texture("t",egui::ColorImage::filled([4,4],Color32::WHITE),egui::TextureOptions::LINEAR);
         let rect=Rect::from_min_size(Pos2::ZERO,Vec2::new(800.0,600.0));let c=Pos2::new(400.0,300.0);
-        let Shape::Mesh(mesh)=texture_outside_circle(&texture,rect,c,100.0) else{panic!("one mesh")};
+        let Shape::Mesh(mesh)=texture_outside_circle(texture.id(),rect,c,100.0) else{panic!("one mesh")};
         for v in &mesh.vertices{
             let d=(v.pos-c).length();
             if d<99.4{assert_eq!(v.color.a(),0,"inside the circle at {d}");}

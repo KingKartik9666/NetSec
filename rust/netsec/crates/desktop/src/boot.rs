@@ -44,9 +44,14 @@ impl Boot{
         let (view,owned_pack)=(shared.clone(),pack.clone());
         std::thread::Builder::new().name("netsec-boot".into()).spawn(move||{
             let began=Instant::now();
+            // The load (asset seal hash, catalog, samples, reference) needs nothing the earlier steps produce, so it runs
+            // beside their pacing and the engine step only joins it. The language pack's own hash pass starts later.
+            let early=root.as_ref().ok().filter(|r|r.join("runtime_assets.json").is_file()).cloned()
+                .and_then(|r|std::thread::Builder::new().name("netsec-load".into()).spawn(move||Application::load(r)).ok());
             let set=|id:&str,state:StepState,detail:&str|{
                 let mut view=view.lock().unwrap_or_else(|e|e.into_inner());
                 if let Some(step)=view.steps.iter_mut().find(|s|s.id==id){step.state=state;step.detail=detail.to_owned();}
+                crate::trace::mark(&format!("boot {id} {state:?}"));
                 drop(view);repaint();
             };
             let phase=|phase:Phase|{view.lock().unwrap_or_else(|e|e.into_inner()).phase=phase;repaint();};
@@ -87,7 +92,8 @@ impl Boot{
                 },
             }
             since=Instant::now();set("engine",StepState::Active,"");
-            let app=match Application::load(root){Ok(app)=>app,Err(e)=>return fail("engine",e)};
+            let loaded=match early{Some(load)=>load.join().unwrap_or_else(|_|Err("The analysis engine stopped while loading.".into())),None=>Application::load(root)};
+            let app=match loaded{Ok(app)=>app,Err(e)=>return fail("engine",e)};
             pace(since);
             set("engine",StepState::Done,"");
             since=Instant::now();set("interface",StepState::Active,"");
