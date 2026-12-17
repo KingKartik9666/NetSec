@@ -482,9 +482,9 @@ impl eframe::App for SetupApp {
                 Page::Removed => {
                     heading(ui, p, "NetSec was removed", "");
                     if self.remove_data {
-                        ui.label("Your settings and history were removed too.");
+                        ui.label("Your settings were removed too.");
                     } else if let Some(data) = data_dir() {
-                        ui.label(format!("Your settings and history are still in {}.", data.display()));
+                        ui.label(format!("Your settings are still in {}.", data.display()));
                     }
                 }
             }
@@ -548,7 +548,7 @@ impl SetupApp {
                 ui.label(format!("Download: {}   ·   Space needed: {}", size(payload.bytes), size(payload.bytes + payload.unpacked_bytes)));
                 ui.label(RichText::new("The optional 2.5 GB language model for written explanations is offered when NetSec first starts.").color(p.muted));
                 if let Some(old) = &self.old {
-                    ui.label(format!("{} {} is installed. Setup replaces it and keeps your settings, history and downloaded language model.", old.name, old.version));
+                    ui.label(format!("{} {} is installed. Setup replaces it and keeps your settings and downloaded language model.", old.name, old.version));
                 }
                 if let Source::Folder(folder) = &self.source {
                     ui.label(RichText::new(format!("Installing from {}", folder.display())).color(p.muted));
@@ -600,7 +600,7 @@ impl SetupApp {
             ui.label(format!("This removes {} with its shortcuts, including the language model if it was downloaded.", dir.display()));
         });
         if let Some(data) = data_dir() {
-            ui.checkbox(&mut self.remove_data, format!("Also remove my settings and history ({})", data.display()));
+            ui.checkbox(&mut self.remove_data, format!("Also remove my settings ({})", data.display()));
         }
     }
 }
@@ -692,7 +692,7 @@ pub fn relaunch_from_temp(args: &Args) -> Result<(), String> {
     command.spawn().map(|_| ()).map_err(|e| format!("Could not start the uninstaller: {e}"))
 }
 
-/// `--uninstall --quiet`: no window; settings and history are kept.
+/// `--uninstall --quiet`: no window; settings are kept.
 pub fn quiet_uninstall(args: &Args) {
     if let Some(dir) = args.dir.clone() {
         let _ = run_uninstall(&dir, false, &Job::detached());

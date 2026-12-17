@@ -20,5 +20,19 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:level='asInvoker' uiAccess='false'");
+        // The installer is downloaded on its own, so it must start on a PC without the Visual C++ Redistributable:
+        // link the vcruntime and the CRT startup statically and keep only the Universal CRT dynamic, which "is now a
+        // Windows component, and ships as part of Windows 10 and later versions".
+        // https://learn.microsoft.com/en-us/cpp/c-runtime-library/crt-library-features?view=msvc-170
+        // (libcmt.lib / libvcruntime.lib are the static /MT libraries; ucrt.lib imports ucrtbase.dll.)
+        let crt_static = env::var("CARGO_CFG_TARGET_FEATURE").is_ok_and(|f| f.split(',').any(|x| x == "crt-static"));
+        if !crt_static {
+            for lib in ["msvcrt.lib", "msvcrtd.lib", "vcruntime.lib", "vcruntimed.lib", "libvcruntimed.lib", "libcmtd.lib", "libucrt.lib", "libucrtd.lib"] {
+                println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:{lib}");
+            }
+            for lib in ["libcmt.lib", "libvcruntime.lib", "ucrt.lib"] {
+                println!("cargo:rustc-link-arg-bins=/DEFAULTLIB:{lib}");
+            }
+        }
     }
 }

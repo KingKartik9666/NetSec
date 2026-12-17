@@ -1,6 +1,7 @@
 //! Unpacks the verified ZIP beside the install folder, checks every file against the package's own seal
 //! (`runtime_assets.json`), carries over an already downloaded language model, and swaps the new folder in.
-//! Any failure before the swap leaves the existing install untouched; a failed swap is rolled back.
+//! Any failure before the swap leaves the existing install untouched; a failed swap is rolled back, and a carried-over
+//! language model is never deleted (it goes back, or waits in `<folder>.model` for the next attempt).
 use crate::fetch::{local, Failure};
 use crate::job::{Job, Stage};
 use crate::payload::Payload;
@@ -236,62 +237,143 @@ pub fn install(payload: &Payload, zip: &Path, plan: &Plan, host: &dyn Host, job:
     let mut report = Report::default();
     job.stage(Stage::Replacing, 0);
     ensure_closed(host, &watched)?;
-    // Keep the 2.5 GB language model already downloaded by the previous version.
-    let mut moved: Option<(PathBuf, PathBuf)> = None;
+    // Keep the 2.5 GB language model already downloaded: from this folder, from a failed earlier attempt, or from the
+    // previous version.
+    let rescue = sibling(dir, "model");
+    let mut carried: Option<Carried> = None;
     if let Some((file, bytes)) = expected_model(&staging) {
-        let mut candidates = vec![dir.join("artifacts").join("llm").join(&file)];
+        let mut candidates = vec![dir.join("artifacts").join("llm").join(&file), rescue.join(&file)];
         if let Some(old) = &plan.old {
             candidates.push(old.model_dir().join(&file));
         }
         let destination = staging.join("artifacts").join("llm").join(&file);
         if let Some(found) = candidates.into_iter().find(|c| fs::metadata(c).map(|m| m.is_file() && m.len() == bytes).unwrap_or(false)) {
-            if fs::rename(&found, &destination).is_ok() {
-                report.model_kept = Some(destination.clone());
-                moved = Some((found, destination));
+            carried = carry_with(|a, b| fs::rename(a, b), &found, &destination, bytes, job);
+            if carried.is_some() {
+                report.model_kept = Some(destination);
             }
         }
     }
-    let put_back = |moved: &Option<(PathBuf, PathBuf)>| {
-        if let Some((from, to)) = moved {
-            let _ = fs::rename(to, from);
+    // The previous version's uninstaller deletes its folder. When the new version goes into that same folder the old
+    // one has to go first; otherwise it is removed only once the new one is in place, so a failure keeps it.
+    let remove_old = |report: &mut Report| {
+        if let Some(old) = &plan.old {
+            job.progress(|s| s.note = format!("Removing {} {}…", old.name, old.version));
+            if let Err(problem) = host.remove_old(old, job) {
+                report.notes.push(format!("The previous version could not be removed automatically ({problem}). Remove it in Settings → Apps."));
+            }
+            job.progress(|s| s.note.clear());
         }
     };
-    if let Some(old) = &plan.old {
-        job.progress(|s| s.note = format!("Removing {} {}…", old.name, old.version));
-        if let Err(problem) = host.remove_old(old, job) {
-            report.notes.push(format!("The previous version could not be removed automatically ({problem}). Remove it in Settings → Apps."));
-        }
-        job.progress(|s| s.note.clear());
+    let old_in_place = plan.old.as_ref().is_some_and(|o| same_path(&o.location, dir));
+    if old_in_place {
+        remove_old(&mut report);
     }
-    // The swap: current → .previous, staging → current, then delete .previous.
+    // The swap with rollback: current → .previous, staging → current, then delete .previous.
     let had_current = dir.exists();
-    if had_current {
-        if let Err(error) = fs::rename(dir, &previous) {
-            put_back(&moved);
-            let _ = fs::remove_dir_all(&staging);
-            return Err(if error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(32) {
-                Failure::Stop("NetSec or a file inside its folder is still open. Close it, then press Retry.".into())
-            } else {
-                local(error)
-            });
-        }
-    }
-    if let Err(error) = fs::rename(&staging, dir) {
+    let swapped = (|| {
         if had_current {
-            let _ = fs::rename(&previous, dir);
+            rename_patiently(dir, &previous)?;
         }
-        put_back(&moved);
-        let _ = fs::remove_dir_all(&staging);
-        return Err(local(error));
+        if let Err(error) = rename_patiently(&staging, dir) {
+            if had_current {
+                let _ = rename_patiently(&previous, dir);
+            }
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if let Err(error) = swapped {
+        let kept = carried.as_ref().and_then(|c| keep_model(c, &rescue));
+        discard_staging(&staging);
+        let mut message = if is_locked(&error) {
+            "NetSec or a file inside its folder is still open. Close it, then press Retry.".to_owned()
+        } else {
+            local(error).message()
+        };
+        if let Some(kept) = kept {
+            message.push_str(&format!(" Your language model was kept in {}; the next attempt uses it.", kept.display()));
+        }
+        return Err(Failure::Stop(message));
     }
     let _ = fs::remove_file(dir.join(STAGING_MARKER));
+    let _ = fs::remove_dir(&rescue);
     if had_current && fs::remove_dir_all(&previous).is_err() {
         report.notes.push(format!("The old folder {} could not be deleted completely; you can delete it yourself.", previous.display()));
+    }
+    if !old_in_place {
+        remove_old(&mut report);
     }
     if let Some(kept) = &report.model_kept {
         report.model_kept = Some(dir.join(kept.strip_prefix(&staging).unwrap_or(kept)));
     }
     Ok(report)
+}
+
+/// A language model taken over from an earlier install.
+struct Carried {
+    from: PathBuf,
+    to: PathBuf,
+    /// Copied because it could not be moved (another drive); the original is still at `from`.
+    copied: bool,
+}
+
+/// Moves `from` to `to` with `rename`, or copies it when it cannot be moved (another drive). A copy of the wrong size
+/// is deleted. `None` means the model was not taken over.
+fn carry_with(rename: impl Fn(&Path, &Path) -> std::io::Result<()>, from: &Path, to: &Path, bytes: u64, job: &Job) -> Option<Carried> {
+    if rename(from, to).is_ok() {
+        return Some(Carried { from: from.to_path_buf(), to: to.to_path_buf(), copied: false });
+    }
+    job.progress(|s| s.note = "Copying the language model…".into());
+    let copied = fs::copy(from, to);
+    job.progress(|s| s.note.clear());
+    if copied.is_ok_and(|n| n == bytes) {
+        return Some(Carried { from: from.to_path_buf(), to: to.to_path_buf(), copied: true });
+    }
+    let _ = fs::remove_file(to);
+    None
+}
+
+/// After a failed swap: puts a carried-over model back where it came from, or, when that folder is gone (its
+/// uninstaller ran), keeps it in `rescue` for the next attempt. Returns the rescue path when it was used.
+fn keep_model(carried: &Carried, rescue: &Path) -> Option<PathBuf> {
+    if carried.copied && carried.from.is_file() {
+        return None;
+    }
+    if carried.from.parent().is_some_and(Path::is_dir) && rename_patiently(&carried.to, &carried.from).is_ok() {
+        return None;
+    }
+    let target = rescue.join(carried.to.file_name()?);
+    fs::create_dir_all(rescue).ok()?;
+    rename_patiently(&carried.to, &target).ok().map(|_| target)
+}
+
+/// Deletes the staging folder; if a locked file keeps part of it, the marker is put back so the next run may clear it.
+fn discard_staging(staging: &Path) {
+    if fs::remove_dir_all(staging).is_err() && staging.is_dir() {
+        let _ = fs::write(staging.join(STAGING_MARKER), b"");
+    }
+}
+
+/// Access denied, sharing or lock violation: typically a virus scanner or the search indexer briefly holding a file.
+fn is_locked(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(test))]
+const RENAME_WAITS_MS: &[u64] = &[100, 250, 500, 1000, 2000];
+#[cfg(test)]
+const RENAME_WAITS_MS: &[u64] = &[5, 10];
+
+/// `fs::rename`, retried for a few seconds while something briefly holds a file.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    for wait in RENAME_WAITS_MS {
+        match fs::rename(from, to) {
+            Err(error) if is_locked(&error) => std::thread::sleep(std::time::Duration::from_millis(*wait)),
+            other => return other,
+        }
+    }
+    fs::rename(from, to)
 }
 
 fn ensure_closed(host: &dyn Host, folders: &[PathBuf]) -> Result<(), Failure> {
@@ -312,8 +394,8 @@ pub fn uninstall_folder(dir: &Path, host: &dyn Host, job: &Job) -> Result<(), Fa
     job.stage(Stage::Removing, 0);
     let removing = sibling(dir, "removing");
     clear_leftover(&removing, MARKER)?;
-    fs::rename(dir, &removing).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) {
+    rename_patiently(dir, &removing).map_err(|e| {
+        if is_locked(&e) {
             Failure::Stop("A file inside the NetSec folder is still open. Close NetSec, then press Retry.".into())
         } else {
             local(e)
@@ -331,20 +413,107 @@ mod tests {
     struct Fake {
         running: Vec<PathBuf>,
         removed: RefCell<Vec<String>>,
+        /// When set, the new install folder: `remove_old` records whether it was already in place.
+        dir: Option<PathBuf>,
+        new_in_place: RefCell<Vec<bool>>,
+        /// When set, the last `running` check (just before the swap) opens this file inside the staging folder
+        /// without sharing, so the folder cannot be renamed, like a virus scanner holding a fresh file.
+        lock_in_staging: Option<PathBuf>,
+        locks: RefCell<Vec<fs::File>>,
     }
     impl Host for Fake {
         fn running(&self, _: &[PathBuf]) -> Vec<PathBuf> {
+            if let Some(file) = &self.lock_in_staging {
+                if file.is_file() && self.locks.borrow().is_empty() {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    self.locks.borrow_mut().push(fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap());
+                }
+            }
             self.running.clone()
         }
         fn remove_old(&self, old: &OldInstall, _: &Job) -> Result<(), String> {
             self.removed.borrow_mut().push(old.key.clone());
+            if let Some(dir) = &self.dir {
+                self.new_in_place.borrow_mut().push(is_ours(dir));
+            }
             // The NSIS uninstaller deletes its own folder.
             let _ = fs::remove_dir_all(&old.location);
             Ok(())
         }
     }
     fn host() -> Fake {
-        Fake { running: Vec::new(), removed: RefCell::new(Vec::new()) }
+        Fake { running: Vec::new(), removed: RefCell::new(Vec::new()), dir: None, new_in_place: RefCell::new(Vec::new()), lock_in_staging: None, locks: RefCell::new(Vec::new()) }
+    }
+
+    fn electron(location: &Path) -> OldInstall {
+        let model_dir = location.join("resources/runtime/artifacts/llm");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(model_dir.join("m.gguf"), b"model").unwrap();
+        fs::write(location.join("NetSec.exe"), b"electron").unwrap();
+        OldInstall { name: "NetSec".into(), version: "0.6.2".into(), location: location.to_path_buf(), quiet_uninstall: String::new(), key: "guid".into() }
+    }
+
+    #[test]
+    fn an_old_version_elsewhere_is_removed_only_after_the_new_one_is_in_place() {
+        let (payload, _keep, zip) = package(None, false);
+        let root = tempfile::tempdir().unwrap();
+        let old = electron(&root.path().join("Old").join("NetSec"));
+        let plan = plan(root.path(), Some(old.clone()));
+        let fake = Fake { dir: Some(plan.dir.clone()), ..host() };
+        let report = install(&payload, &zip, &plan, &fake, &Job::detached()).unwrap();
+        assert_eq!(fake.new_in_place.borrow().as_slice(), [true]);
+        assert_eq!(fs::read(plan.dir.join("artifacts/llm/m.gguf")).unwrap(), b"model");
+        assert!(report.model_kept.is_some() && !old.location.exists());
+    }
+
+    #[test]
+    fn a_failed_swap_keeps_the_old_version_and_its_model() {
+        let (payload, _keep, zip) = package(None, false);
+        let root = tempfile::tempdir().unwrap();
+        let old = electron(&root.path().join("Old").join("NetSec"));
+        let plan = plan(root.path(), Some(old.clone()));
+        let fake = Fake { lock_in_staging: Some(sibling(&plan.dir, "installing").join("bin/NetSec.exe")), ..host() };
+        match install(&payload, &zip, &plan, &fake, &Job::detached()) {
+            Err(Failure::Stop(m)) => assert!(m.contains("still open"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(fake.removed.borrow().is_empty(), "the old version stays when the new one could not be put in place");
+        assert_eq!(fs::read(old.model_dir().join("m.gguf")).unwrap(), b"model");
+        assert!(!plan.dir.exists());
+    }
+
+    #[test]
+    fn a_failed_swap_after_the_old_version_left_keeps_its_model_for_the_next_try() {
+        let (payload, _keep, zip) = package(None, false);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Programs").join("NetSec");
+        let old = electron(&dir);
+        let plan = plan(root.path(), Some(old));
+        let fake = Fake { lock_in_staging: Some(sibling(&dir, "installing").join("bin/NetSec.exe")), ..host() };
+        let kept = sibling(&dir, "model").join("m.gguf");
+        match install(&payload, &zip, &plan, &fake, &Job::detached()) {
+            Err(Failure::Stop(m)) => assert!(m.contains(&kept.display().to_string()), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&kept).unwrap(), b"model");
+        fake.locks.borrow_mut().clear();
+        let retry = Plan { old: None, ..plan };
+        let report = install(&payload, &zip, &retry, &host(), &Job::detached()).unwrap();
+        assert_eq!(fs::read(retry.dir.join("artifacts/llm/m.gguf")).unwrap(), b"model");
+        assert!(report.model_kept.is_some() && !sibling(&dir, "model").exists());
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_moved_is_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let (from, to) = (root.path().join("a.gguf"), root.path().join("b.gguf"));
+        fs::write(&from, b"model").unwrap();
+        let other_drive = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(17));
+        let carried = carry_with(other_drive, &from, &to, 5, &Job::detached()).unwrap();
+        assert!(carried.copied);
+        assert_eq!((fs::read(&from).unwrap(), fs::read(&to).unwrap()), (b"model".to_vec(), b"model".to_vec()));
+        assert!(carry_with(other_drive, &from, &root.path().join("c.gguf"), 6, &Job::detached()).is_none(), "a size mismatch is not kept");
+        assert!(!root.path().join("c.gguf").exists());
     }
 
     fn sha(bytes: &[u8]) -> String {
@@ -457,7 +626,7 @@ mod tests {
     fn running_app_blocks_the_install() {
         let (payload, _keep, zip) = package(None, false);
         let root = tempfile::tempdir().unwrap();
-        let fake = Fake { running: vec![PathBuf::from(r"C:\x\NetSec.exe")], removed: RefCell::new(Vec::new()) };
+        let fake = Fake { running: vec![PathBuf::from(r"C:\x\NetSec.exe")], ..host() };
         assert!(matches!(install(&payload, &zip, &plan(root.path(), None), &fake, &Job::detached()), Err(Failure::Stop(m)) if m.contains("still running")));
     }
 

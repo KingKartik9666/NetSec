@@ -98,15 +98,22 @@ Output, in `artifacts/desktop/releases/<version>/`:
 
 The installer is per-user and needs no administrator rights. It downloads the
 parts from that release over HTTPS (or reads them from a folder with
-`--source <dir>`), resumes interrupted downloads, and checks every part, the joined
-ZIP and every unpacked file against the hashes embedded at build time. It installs
-to `%LOCALAPPDATA%\Programs\NetSec` by default, swaps the new version in atomically,
-keeps an already downloaded language model, removes an old Electron install (0.6.x)
-through its own quiet uninstaller, and adds a Start-menu shortcut (Desktop optional)
-and an Apps & features entry. `uninstall.exe --uninstall` removes it again; settings
-and history in `%APPDATA%\NetSec` stay unless the person ticks the box to remove
-them. Unattended use: `--quiet`, `--dir <path>`, `--no-desktop-shortcut`,
-`--log <file>`. Design: `docs/superpowers/specs/2026-12-17-setup-bootstrapper-design.md`.
+`--source <dir>`), resumes interrupted downloads, and checks every part and the
+joined ZIP against the hashes embedded at build time, then every unpacked file
+against the package's seal (`runtime_assets.json`). It installs to
+`%LOCALAPPDATA%\Programs\NetSec` by default with a folder swap that is retried
+while a file is briefly locked and rolled back on failure. It keeps an already
+downloaded language model (copied when the old install is on another drive; never
+deleted on failure: it goes back, or waits in `<folder>.model` for the next try).
+It finds an old Electron install (0.6.x) registered for the current user (HKCU)
+and removes it through its own quiet uninstaller, after the new version is in
+place unless both share one folder. It adds a Start-menu shortcut (Desktop
+optional) and an Apps & features entry. `uninstall.exe --uninstall` removes it
+again; settings in `%APPDATA%\NetSec` stay unless the person ticks the box to
+remove them. The installer links the vcruntime statically (only the Windows UCRT
+is imported), so it needs no Visual C++ Redistributable. Unattended use:
+`--quiet`, `--dir <path>`, `--no-desktop-shortcut`, `--log <file>`. Design:
+`docs/superpowers/specs/2026-12-17-setup-bootstrapper-design.md`.
 
 The installed application does not require Node, Python, Rust or credentials.
 `experiment.build_desktop` is the legacy Python freeze path, not this release's
@@ -118,8 +125,8 @@ installer is not code-signed, so Windows SmartScreen may warn before it runs.
 ## Verification
 
 ```powershell
-.\.venv\Scripts\python.exe -m tools.verify_native_app
-.\.venv\Scripts\python.exe -m tools.verify_native_chat --browser --output artifacts/locked_explainer_20261031/verification/chat
+.\.venv\Scripts\python.exe -m tools.verify_native_app --phases models,xai,english,partial,live77
+.\.venv\Scripts\python.exe -m tools.verify_native_chat --output artifacts/locked_explainer_20261031/verification/chat
 .\.venv\Scripts\python.exe tools/eval_explainer.py
 .\.venv\Scripts\python.exe -m tools.verify_native_ownership --output artifacts/native-ownership-check
 .\.venv\Scripts\python.exe run_demo.py
@@ -131,8 +138,8 @@ installer is not code-signed, so Windows SmartScreen may warn before it runs.
 ```
 
 Run `cargo test --workspace` inside `rust/netsec`. Runtime checks never train,
-load locked held-out tests or start packet capture. Synthetic browser race tests
-are state regression evidence, not detector accuracy evidence.
+load locked held-out tests or start packet capture. The state race tests in
+`crates/desktop/src/logic` are regression evidence, not detector accuracy evidence.
 
 The React renderer's and the Electron shell's Node test suites, and
 `tools/verify_native_desktop.py`, which drove the Electron window, were removed

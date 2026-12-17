@@ -6,7 +6,7 @@
 //!   (none)                    install from the GitHub release named in the compiled-in description
 //!   --source <folder>         install from local part files (and `payload.json` in a development build)
 //!   --dir <folder>            install folder (or the folder to remove)
-//!   --uninstall [--quiet]     remove NetSec; `--quiet` shows no window and keeps settings and history
+//!   --uninstall [--quiet]     remove NetSec; `--quiet` shows no window and keeps settings
 //!   --quiet                   install without a window (exit code 0 on success); with --log <file> for the outcome
 //!   --no-desktop-shortcut     quiet install without a desktop shortcut
 #![cfg_attr(not(test), windows_subsystem = "windows")]

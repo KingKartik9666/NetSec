@@ -18,7 +18,7 @@ From the existing project environment in Windows PowerShell:
 
 For a source checkout, follow [the native application guide](docs/NATIVE_APP.md) to build Rust and stage the approved native model assets; Node.js is no longer needed. Python remains available for research, build helpers and the synthetic demo. The packaged desktop app includes its runtime and local model assets.
 
-Download the verified Windows installer or full app-folder ZIP from [NetSec 0.4.0](https://github.com/KingKartik9666/NetSec/releases/tag/v0.4.0-windows). The installer updates an existing installation; the package runs without a Python installation. See [downloads and checksums](downloads/README.md) and [the update notes](docs/UPDATES_0.4.0.md). This Windows x64 build is unsigned; Linux runtime execution has not been verified here.
+Download `NetSec-Setup-0.7.0.exe` from [NetSec 0.7.0](https://github.com/KingKartik9666/NetSec/releases/tag/v0.7.0-windows) and run it. This small online installer downloads the app from the same release, checks it against SHA-256 values built into the installer, and installs it for your Windows account without administrator rights. It replaces a 0.6.x install and keeps its downloaded language model. `SHA256SUMS-0.7.0.txt` lists the release files' digests. See [the update notes](docs/UPDATES_0.7.0.md). The installer and app are Windows x64 only and unsigned, so SmartScreen may warn.
 
 ## Use the app
 
@@ -27,7 +27,7 @@ Download the verified Windows installer or full app-folder ZIP from [NetSec 0.4.
 - **CSV analysis:** analyze up to 500 compatible rows / 10 MB; download an example first. Recognized partial columns are accepted, blanks remain missing and genuine zeros stay zero. Custom feature combinations are marked unvalidated. Unrelated schemas and arbitrary PCAPs are not compatible CSV inputs.
 - **Explanation:** inspect signed TreeSHAP, request LIME and global model statistics, or explicitly ask the local Qwen model to describe the supplied evidence. Generated wording can be wrong; verify it against the actual evidence.
 
-Npcap is a separately licensed driver. The installer integration offers an optional verified download and opens the vendor's interactive wizard; it does not embed or silently install Npcap. See [live monitoring](docs/LIVE_MONITORING.md).
+Npcap is a separately licensed driver. NetSec does not install it; install it yourself for packet mode (the Live page links to npcap.com). See [live monitoring](docs/LIVE_MONITORING.md).
 
 ## Research status
 
