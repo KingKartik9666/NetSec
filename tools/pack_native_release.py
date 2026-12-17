@@ -109,7 +109,7 @@ def make_payload(package: Path, out: Path, app_version: str, part_bytes: int = P
         "unpacked_bytes": unpacked, "files": count,
         "parts": [{"name": p.name, "bytes": p.stat().st_size, "sha256": digest(p)} for p in parts],
     }
-    (out / "payload.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    (out / "payload.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
     return payload
 
 
@@ -125,7 +125,7 @@ def finish(out: Path, app_version: str, setup_exe: Path) -> Path:
         if digest(part) != recorded["sha256"]:
             raise SystemExit(f"{part.name} no longer matches payload.json; run `payload` again")
     sums = out / f"SHA256SUMS-{app_version}.txt"
-    sums.write_text("".join(f"{digest(p)}  {p.name}\n" for p in uploads), encoding="utf-8")
+    sums.write_text("".join(f"{digest(p)}  {p.name}\n" for p in uploads), encoding="utf-8", newline="\n")
     return sums
 
 

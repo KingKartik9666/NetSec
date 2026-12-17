@@ -60,7 +60,9 @@ def test_finish_writes_sums_and_rejects_changed_parts(tmp_path):
     payload = pack.make_payload(pkg, out, "0.7.0", part_bytes=700)
     setup = tmp_path / "NetSec-Setup.exe"
     setup.write_bytes(b"MZ setup")
-    sums = pack.finish(out, "0.7.0", setup).read_text(encoding="utf-8").splitlines()
+    raw = pack.finish(out, "0.7.0", setup).read_bytes()
+    assert b"\r" not in raw, "SHA256SUMS must use LF so `sha256sum -c` works on every platform"
+    sums = raw.decode("utf-8").splitlines()
     assert sums[0] == f"{hashlib.sha256(b'MZ setup').hexdigest()}  NetSec-Setup-0.7.0.exe"
     assert len(sums) == 1 + len(payload["parts"])
     (out / payload["parts"][0]["name"]).write_bytes(b"changed")
