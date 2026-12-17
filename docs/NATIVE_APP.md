@@ -1,17 +1,21 @@
-# NetSec 0.4 desktop architecture
+# NetSec native desktop architecture
 
-The active application is **Electron + React/TypeScript + Rust**, following the
-owner's 24 October 2026 correction. Tauri has been retired from the active source
-and build. The cream/coral theme, typography and existing layout are retained.
+The application is **`NetSec.exe`, one native Rust executable** (eframe/egui on
+wgpu) that draws its own window and hosts the analysis runtime in-process. The
+**Electron shell and the React/TypeScript renderer were removed in NetSec 0.7**
+(owner decision, 16 December 2026). They had been the desktop since NetSec 0.4,
+following the owner's 24 October 2026 correction, and remain in the Git history.
+Tauri was retired before that.
 
 ## Boundaries
 
-- `framework/app/desktop`: sandboxed Electron window, fixed-action preload,
-  authenticated startup, native process supervision and installer configuration.
-- `rust/netsec/web/src`: React screens, typed API contracts, analysis/evidence
-  state, live observations and window controls. Vite emits `web/dist` only.
-- `rust/netsec/crates/runtime`: loopback HTTP, input snapshots, cancellable jobs,
-  native workers, explanations, explicit monitoring and local language execution.
+- `rust/netsec/crates/desktop`: the Windows app (`NetSec.exe`): window, screens,
+  frameless chrome, themes and the per-user data folder. It calls the runtime
+  directly; there is no web view, Node.js or Electron.
+- `rust/netsec/crates/runtime`: input snapshots, cancellable jobs, native workers,
+  explanations, explicit monitoring and local language execution, through the
+  transport-free service layer (`service.rs`). Its loopback HTTP adapter
+  (`transport.rs`, `netsec-runtime.exe`) remains for the verification tools.
 - `rust/netsec/crates/models` and `explain`: existing native model and explanation
   implementations. These remain unchanged by the shell/renderer migration.
 - Python remains for research, approved model export and development verification.
@@ -61,17 +65,12 @@ change results.
 
 ## Build and run
 
-Build prerequisites: Windows x64, Node.js, the Rust MSVC toolchain pinned in
+Build prerequisites: Windows x64, the Rust MSVC toolchain pinned in
 `rust/netsec/rust-toolchain.toml`, Microsoft C++ build tools/redistributable files,
 the project Python environment, and the already-approved native model/LLM assets.
+Node.js is no longer needed: the Electron shell and React renderer, with their npm
+and pnpm lockfiles, were removed in 0.7.
 Source checkout alone deliberately does not contain model weights or datasets.
-
-Install build dependencies once (network is needed only for this development step):
-
-```powershell
-npm.cmd --prefix rust/netsec/web ci
-pnpm.cmd --dir framework/app/desktop install --frozen-lockfile
-```
 
 Build and seal the native development/staging resources:
 
@@ -80,29 +79,48 @@ Build and seal the native development/staging resources:
 .\.venv\Scripts\python.exe run_desktop.py
 ```
 
-Build the local Windows installer after verification:
+Build the release and its online installer after verification:
 
 ```powershell
 .\.venv\Scripts\python.exe tools/build_native_desktop.py --installer
 ```
 
-Output: `artifacts/desktop/releases/NetSec-Setup-0.4.1-x64.exe`.
+This stages the app (`artifacts/application/package_root`), then
+`tools/pack_native_release.py` packs it, without the optional language model,
+into a deterministic ZIP split into parts of at most 512 MiB. It describes the
+parts in `payload.json`, which the `netsec-setup` crate embeds at build time.
+Output, in `artifacts/desktop/releases/<version>/`:
+
+- `NetSec-Setup-<version>.exe`: the installer people download (about 14 MB);
+- `NetSec-<version>-x64.zip.001`, `.002`, ...: the payload parts, uploaded to the
+  same GitHub release (tag `v<version>-windows`);
+- `SHA256SUMS-<version>.txt`.
+
+The installer is per-user and needs no administrator rights. It downloads the
+parts from that release over HTTPS (or reads them from a folder with
+`--source <dir>`), resumes interrupted downloads, and checks every part, the joined
+ZIP and every unpacked file against the hashes embedded at build time. It installs
+to `%LOCALAPPDATA%\Programs\NetSec` by default, swaps the new version in atomically,
+keeps an already downloaded language model, removes an old Electron install (0.6.x)
+through its own quiet uninstaller, and adds a Start-menu shortcut (Desktop optional)
+and an Apps & features entry. `uninstall.exe --uninstall` removes it again; settings
+and history in `%APPDATA%\NetSec` stay unless the person ticks the box to remove
+them. Unattended use: `--quiet`, `--dir <path>`, `--no-desktop-shortcut`,
+`--log <file>`. Design: `docs/superpowers/specs/2026-12-17-setup-bootstrapper-design.md`.
+
 The installed application does not require Node, Python, Rust or credentials.
 `experiment.build_desktop` is the legacy Python freeze path, not this release's
-build command. The installer retains `edu.imdai.security` and per-user upgrade
-identity. No Npcap redistributable is bundled; packet capture remains an optional
-explicit driver-dependent capability. The ordinary app starts offline; detectors run on the CPU and only the language server uses a free GPU.
+build command. No Npcap redistributable is bundled; packet capture remains an
+optional explicit driver-dependent capability. The ordinary app starts offline;
+detectors run on the CPU and only the language server uses a free GPU. The
+installer is not code-signed, so Windows SmartScreen may warn before it runs.
 
 ## Verification
 
 ```powershell
-npm.cmd --prefix rust/netsec/web test
-npm.cmd --prefix rust/netsec/web run build
-node --test framework/app/desktop/tests/native-runtime.test.cjs
 .\.venv\Scripts\python.exe -m tools.verify_native_app
 .\.venv\Scripts\python.exe -m tools.verify_native_chat --browser --output artifacts/locked_explainer_20261031/verification/chat
 .\.venv\Scripts\python.exe tools/eval_explainer.py
-.\.venv\Scripts\python.exe tools/verify_native_desktop.py
 .\.venv\Scripts\python.exe -m tools.verify_native_ownership --output artifacts/native-ownership-check
 .\.venv\Scripts\python.exe run_demo.py
 .\.venv\Scripts\python.exe run_demo.py --sample benign
@@ -116,11 +134,20 @@ Run `cargo test --workspace` inside `rust/netsec`. Runtime checks never train,
 load locked held-out tests or start packet capture. Synthetic browser race tests
 are state regression evidence, not detector accuracy evidence.
 
-## Native window (egui, in progress since 15 December 2026)
+The React renderer's and the Electron shell's Node test suites, and
+`tools/verify_native_desktop.py`, which drove the Electron window, were removed
+with them in 0.7. The React rules and their test cases live on as Rust tests in
+`crates/desktop/src/logic`. Open item: the `http` and `browser` phases of
+`tools.verify_native_app` and `tools.verify_native_chat --browser` still load the
+web pages that `netsec-runtime.exe` served from the renderer's build output, so
+in a clean checkout they have nothing to load.
+
+## Native window (egui, since 15 December 2026)
 
 The fully native Windows app lives in `rust/netsec/crates/desktop` (binary `NetSec.exe`, eframe/egui 0.38 on wgpu).
 It hosts `netsec-runtime` in-process through `crates/runtime/src/service.rs`; there is no web view, Node or loopback
-HTTP in this path. Electron and React stay in the tree until the native release is published (owner decision).
+HTTP in this path. The Electron shell and the React renderer were removed in 0.7 (owner decision, 16 December 2026);
+the window icon now lives in `crates/desktop/assets` (`icon.png`, `icon.ico`).
 
 ```powershell
 . .\.tools\msvc-env.ps1            # local VS Build Tools; sets $cargo
@@ -139,20 +166,22 @@ never padded). The ring eases between steps, and the orbit repaints at the displ
 is ready, the ring finishes and the boot column fades away. The workspace then enters gently: 150 ms hidden, so its
 heavy first frame is unseen, then a 1.2 s fade and rise, header included.
 
-CI (`.github/workflows/ci.yml` in the delivery checkout) builds the desktop crate and runs every test that does not
-need local-only artifacts. `release.yml` builds `NetSec.exe` as a workflow artifact only: it publishes no GitHub
-release and builds no installer.
+CI (`.github/workflows/ci.yml` in the delivery checkout) builds the desktop and installer crates and runs every test
+that does not need local-only artifacts. `release.yml` builds `NetSec.exe` as a workflow artifact only: it publishes
+no GitHub release. The installer is built on the build PC, where the local-only package it describes exists.
 
 ## Ownership and packaging
 
-Electron generates an ephemeral 256-bit token and bootstraps an HttpOnly,
-SameSite cookie on its own loopback service. The renderer has no Node or raw IPC.
-Requests, navigation and new windows are constrained to the owned workspace.
-Windows job ownership retires native descendants even on forced runtime exit;
-parent-stdin EOF and explicit shutdown handle normal shell termination.
+`NetSec.exe` hosts the runtime in-process, so there is no loopback session to
+authenticate and no renderer process. Windows job ownership retires native
+descendants (prediction workers and `llama-server`) even on a forced exit.
+The Electron shell's token bootstrap, preload bridge and navigation guards went
+with it in 0.7. `netsec-runtime.exe`, the HTTP adapter kept for the verification
+tools, still requires its per-launch 256-bit session token (header or HttpOnly,
+SameSite cookie) and stops on parent-stdin EOF or explicit shutdown.
 
-Staging seals compiled React assets, approved native model exports, the language
-model and its license, license notices and the native executable. For both llama
+Staging seals the native executable (`bin/NetSec.exe`), approved native model
+exports, the language model and its license, and license notices. For both llama
 folders (`native-b11564` CPU and `native-b11564-cuda`) it stages exactly the files
 the runtime pins: `llama-server.exe`, every DLL except the other llama.cpp tools'
 entry DLLs, and the folder's license files (`tools/stage_native_app.py`
@@ -169,7 +198,7 @@ for recovery and excluded from source delivery. Existing research artifacts are
 unchanged. Direct installation verification on this PC is distinct from clean-VM
 qualification, signing and Microsoft Store certification; those are separate gates.
 
-Dependency decisions checked against official documentation on 24 October 2026:
+Historical (24 October 2026): the removed renderer's tooling was checked against
 [React build tooling](https://react.dev/learn/build-a-react-app-from-scratch) and
-[Vite setup and Node requirements](https://vite.dev/guide/). Versions are pinned in
-the renderer and desktop lockfiles; Vite runs only during development/build.
+[Vite setup and Node requirements](https://vite.dev/guide/); its versions were
+pinned in the renderer and Electron lockfiles, which left with them in 0.7.

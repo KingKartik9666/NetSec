@@ -549,6 +549,7 @@ impl FontsImpl {
     /// The parsed faces and the fallback chains survive; only the atlas starts over.
     pub fn set_options(&mut self, options: TextOptions) {
         self.faces.set_options(options);
+        // NetSec patch: renew (keep the texture when the size fits) instead of `GlyphAtlas::new`.
         self.glyphs = self.glyphs.renewed(options);
     }
 

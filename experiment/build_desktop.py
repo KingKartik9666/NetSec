@@ -20,7 +20,6 @@ import sys
 import threading
 import urllib.error
 import urllib.request
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "artifacts/desktop"
@@ -176,45 +175,8 @@ def smoke_test(executable):
     return records
 
 
-def source_archive():
-    """Portable build sources + frozen runtime assets; no raw research datasets."""
-    metadata = json.loads((ROOT / "framework/app/desktop/package.json").read_text(encoding="utf-8"))
-    archive = owned(BUILD / f"releases/{metadata['build']['productName']}-{metadata['version']}-linux-build-source.zip")
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    included = {}
-    for source in (ROOT / "framework").rglob("*.py"):
-        relative = source.relative_to(ROOT)
-        if not {"node_modules", "__pycache__", "training"}.intersection(relative.parts):
-            included[relative.as_posix()] = source
-    for directory in ["framework/app/templates", "framework/app/static"]:
-        for source in (ROOT / directory).rglob("*"):
-            if source.is_file() and "__pycache__" not in source.parts:
-                included[source.relative_to(ROOT).as_posix()] = source
-    included["framework/rag/knowledge.json"] = ROOT / "framework/rag/knowledge.json"
-    desktop = ROOT / "framework/app/desktop"
-    for source in desktop.rglob("*"):
-        if source.is_file() and not {"node_modules", "__pycache__"}.intersection(source.relative_to(desktop).parts):
-            included[source.relative_to(ROOT).as_posix()] = source
-    for filename in ["run_desktop.py", "requirements-desktop.txt", "experiment/__init__.py",
-                     "experiment/build_desktop.py", "experiment/frozen_code_verification.py", "experiment/setup_local_llm.py", "docs/DESKTOP.md",
-                     "docs/PROJECT_CONTEXT.md", "docs/ARCHITECTURE.md", "docs/HEM_INTEGRATION.md", "docs/RAG.md"]:
-        included[filename] = ROOT / filename
-    for source in (BUILD / "verification/rag_corpus_sources").glob("*"):
-        if source.is_file():
-            included[source.relative_to(ROOT).as_posix()] = source
-    for name in ["xgboost_app", "packet_live", "xgboost_partial", "xgboost_partial_enhanced"]:
-        if name.startswith("xgboost_partial") and not (BUILD / "staging/framework/models" / name / "bundle.json").is_file():
-            continue
-        for filename in ["bundle.json", "model.ubj", "xai_reference.json", "xai_reference.npz"]:
-            included[f"framework/models/{name}/{filename}"] = BUILD / "staging/framework/models" / name / filename
-    for filename in ["qwen2.5-0.5b-instruct-q4_k_m.gguf", "model.json", "LICENSE"]:
-        included[f"artifacts/llm/qwen/{filename}"] = ROOT / "artifacts/llm/qwen" / filename
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as stream:
-        stream.writestr("README.txt", "IMDAI Linux x64 desktop build sources\n\nRead docs/DESKTOP.md. Build the backend on Linux before creating an AppImage.\nThis archive is source, not a verified Linux binary. The Windows setup EXE is separate.\nPortable checkpoints, training-only XAI references and the small offline LLM are included.\nRaw research datasets and CUDA training environments are not required.\n")
-        for relative, source in sorted(included.items()):
-            stream.write(source, relative, compress_type=zipfile.ZIP_STORED if source.suffix == ".gguf" else zipfile.ZIP_DEFLATED)
-    print(f"Portable Linux build source archive: {archive} ({archive.stat().st_size} bytes)", flush=True)
-    return archive
+# NetSec 0.7 removed the former --source-archive option. It packed the backend sources, staged models and the Electron
+# shell for a Linux AppImage build, and the Electron shell left the repository in 0.7 (Git history keeps both).
 
 
 def refresh_assets(executable):
@@ -243,13 +205,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install", action="store_true", help="Create/update the isolated CPU build environment")
     parser.add_argument("--smoke-only", action="store_true")
-    parser.add_argument("--source-archive", action="store_true", help="Package portable build sources and models for a native Linux build")
     parser.add_argument("--refresh-assets", action="store_true", help="Refresh UI files in an existing backend, then repeat its smoke test")
     args = parser.parse_args()
-    if args.source_archive:
-        with build_lock():
-            source_archive()
-        return 0
     environment = owned(BUILD / "build-env")
     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if args.install:

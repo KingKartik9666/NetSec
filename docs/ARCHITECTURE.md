@@ -1,40 +1,35 @@
 # Architecture
 
-> Current desktop architecture (24 October 2026): Electron, React/TypeScript and native Rust inference across ten visible models. [NATIVE_APP.md](NATIVE_APP.md) supersedes historical Python-service, Tauri and four-model delivery directions below. Research workflows remain separate.
+> Current desktop (NetSec 0.7, December 2026): `NetSec.exe`, one native Rust (egui) Windows app that runs native inference across ten visible models in-process. The Electron shell and the React/TypeScript UI were removed in 0.7. [NATIVE_APP.md](NATIVE_APP.md) supersedes historical Electron, Python-service, Tauri and four-model delivery directions below. Research workflows remain separate.
 
 The framework separates observation, detection, explainability and language generation. The current desktop is a local research tool, with distinct real-data and synthetic paths. Read the historical research direction in [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md); the boundaries below describe current source.
 
 ## Desktop runtime
 
 ```text
-run_desktop.py
-→ Electron window
-→ owned Python desktop_backend service
-→ authenticated HTTP on random 127.0.0.1 port
-→ local UI / bounded analysis APIs
+run_desktop.py (developer launcher) or the installed app
+→ NetSec.exe (rust/netsec/crates/desktop, egui)
+→ netsec-runtime in-process (crates/runtime/src/service.rs)
+→ isolated native prediction workers (NetSec.exe --predict-worker)
+   and the optional local llama-server for plain English
 ```
 
-`framework/app/desktop/main.cjs` launches the project interpreter in development or the native frozen backend in a package. A fresh 64-character session token guards every desktop API/static request. The renderer has Node integration disabled, context isolation and sandboxing enabled, and remote requests blocked. Only the official Npcap help URLs are allowed to open externally.
+`NetSec.exe` draws its own frameless window and calls the runtime directly: there is no web view, Node.js, Electron or loopback HTTP between the window and the analysis code. The Electron shell and the React/TypeScript renderer were removed in NetSec 0.7 and remain in the Git history. See [NATIVE_APP.md](NATIVE_APP.md).
 
-`framework/app/desktop_backend.py` binds an ephemeral loopback port, reports readiness, serves requests and stops the monitor/server on shutdown or parent-input EOF. Electron sends shutdown on exit and terminates a child that exceeds its timeout. A second instance focuses the existing window. No observation, retraining or language generation starts automatically.
+The rest of this section describes the retained legacy Python app. `framework/app/desktop_backend.py`, the service the Python-era Electron desktop (NetSec 0.3) launched, binds an ephemeral loopback port, reports readiness, serves requests and stops the monitor/server on shutdown or parent-input EOF. No observation, retraining or language generation starts automatically.
 
 `framework/app/server.py` bounds requests to 10 MB, validates local host/origin, uses no debug mode and keeps uploads in memory. `run_app.py` is the optional developer/browser launcher using the same app on a chosen fixed port, without the desktop session token.
 
-The NetSec UI serves Home (`/`), Live screening (`/live`), CSV analysis (`/csv`)
+The legacy Python UI serves Home (`/`), Live screening (`/live`), CSV analysis (`/csv`)
 and Samples (`/samples`) as separate pages. Each analysis page retains the
 XAI and explicitly requested local LLM panels. Shared local loading, error and
 exit surfaces cover initialization, missing pages and session closure. API errors
 remain JSON; recoverable input errors remain in the workspace. Exit cancellation
 preserves current evidence; confirmed desktop exit stops the owned service.
 
-The frameless Electron window uses themed draggable chrome and fixed
-minimize/maximize/close controls. Its sandboxed preload exposes only named
-window actions and state notifications, with sender/main-frame validation;
-it does not expose arbitrary IPC or Node access. A separate local-file shell can
-display startup/runtime failures while the HTTP service is unavailable. Browser
-mode uses the same app surfaces within the tab and retains browser-owned chrome.
+The Electron window chrome, preload bridge and startup shell that earlier versions of this page described were removed with the Electron shell in 0.7; `NetSec.exe` draws its own chrome (`crates/desktop/src/chrome.rs`). Browser mode of the legacy Python app uses the same app surfaces within the tab and retains browser-owned chrome.
 
-The package configuration stages CPU runtime resources, versioned models and Qwen separately from retained research originals. Windows NSIS releases have their own build/runtime verification records. Linux packaging requires its own verified native backend and is not runtime-tested in this Windows session. See [APP.md](APP.md).
+The Electron NSIS and AppImage package configuration went with the shell in 0.7. Earlier Windows NSIS releases keep their own build/runtime verification records; native staging is described in [NATIVE_APP.md](NATIVE_APP.md). See [APP.md](APP.md).
 
 ## Real-data observation and model flow
 

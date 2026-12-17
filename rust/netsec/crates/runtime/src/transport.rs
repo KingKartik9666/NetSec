@@ -57,7 +57,11 @@ async fn bootstrap(State(state):State<Server>,Query(query):Query<Bootstrap>)->Re
 }
 async fn page(State(state):State<Server>)->Result<Response,ApiError>{
     let path=state.app.root.join("rust/netsec/web/dist/index.html");
-    let html=std::fs::read_to_string(path).map_err(|e|ApiError(StatusCode::SERVICE_UNAVAILABLE,e.to_string()))?;
+    let html=std::fs::read_to_string(path).map_err(|e|match e.kind(){
+        // The React renderer this page served left the repository in 0.7; the API routes still work.
+        std::io::ErrorKind::NotFound=>ApiError(StatusCode::NOT_FOUND,"The browser interface was removed in NetSec 0.7. Use NetSec.exe; this server still answers /api/v1.".into()),
+        _=>ApiError(StatusCode::SERVICE_UNAVAILABLE,e.to_string()),
+    })?;
     let html=if std::env::var_os("NETSEC_DESKTOP").is_some(){html.replace("class=\"native-app\"","class=\"native-app\" data-desktop=\"true\"")}else{html};
     Ok(([(header::CONTENT_TYPE,"text/html; charset=utf-8")],html).into_response())
 }

@@ -1,6 +1,6 @@
 # NetSec
 
-Current desktop: **Electron + React/TypeScript + Rust native inference**, with ten visible models and the existing theme. See [the native application guide](docs/NATIVE_APP.md) for architecture, build and verification. Python sections below describe retained research and legacy workflows.
+Current desktop: **`NetSec.exe`, a native Rust (egui) Windows app** with in-process native inference and ten visible models. The Electron shell and the React/TypeScript UI were removed in 0.7. See [the native application guide](docs/NATIVE_APP.md) for architecture, build and verification. Python sections below describe retained research and legacy workflows.
 
 A local desktop research app for **PC traffic observation → model prediction → explainable evidence → optional language explanation**.
 
@@ -14,9 +14,9 @@ From the existing project environment in Windows PowerShell:
 .\.venv\Scripts\python.exe run_desktop.py
 ```
 
-The Electron window hosts the React/TypeScript interface and starts its own authenticated native Rust service on a random local port. The service and its native workers close with the window. No browser address, API key or GPU is needed.
+`NetSec.exe` draws its own window and runs the native Rust analysis runtime in-process; its native workers close with the window. No browser address, API key or GPU is needed.
 
-For a source checkout, follow [the native application guide](docs/NATIVE_APP.md) to install the frontend and Electron dependencies, build Rust and stage the approved native model assets. Python remains available for research, build helpers and the synthetic demo. The packaged desktop app includes its runtime and local model assets.
+For a source checkout, follow [the native application guide](docs/NATIVE_APP.md) to build Rust and stage the approved native model assets; Node.js is no longer needed. Python remains available for research, build helpers and the synthetic demo. The packaged desktop app includes its runtime and local model assets.
 
 Download the verified Windows installer or full app-folder ZIP from [NetSec 0.4.0](https://github.com/KingKartik9666/NetSec/releases/tag/v0.4.0-windows). The installer updates an existing installation; the package runs without a Python installation. See [downloads and checksums](downloads/README.md) and [the update notes](docs/UPDATES_0.4.0.md). This Windows x64 build is unsigned; Linux runtime execution has not been verified here.
 

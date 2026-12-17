@@ -327,14 +327,16 @@ pub(crate) mod tests{
     use serde_json::json;
     use std::path::{Path,PathBuf};
 
-    /// Finds `relative` under an ancestor of this crate, as `web/...` (real crate) or `rust/netsec/web/...` (a copy elsewhere).
+    /// Finds `relative` under an ancestor of this crate, as `crates/...` (under `rust/netsec`) or `rust/...` (under the
+    /// project root), also below `rust/netsec` of each ancestor (a copy elsewhere).
     pub(crate) fn find(relative:&str)->PathBuf{
         let manifest=Path::new(env!("CARGO_MANIFEST_DIR"));
         manifest.ancestors().flat_map(|dir|[dir.join(relative),dir.join("rust/netsec").join(relative)])
             .find(|path|path.is_file()).unwrap_or_else(||panic!("{relative} not found above {}",manifest.display()))
     }
     fn load(relative:&str)->Value{serde_json::from_slice(&std::fs::read(find(relative)).unwrap()).unwrap()}
-    fn fixture()->Value{load("web/tests/fixtures/live77_status.json")}
+    /// The live-page UI-contract fixture (moved here from the React renderer's tests when 0.7 removed it).
+    fn fixture()->Value{load("crates/desktop/src/logic/testdata/live77_status.json")}
     fn bundle()->Value{
         let manifest=Path::new(env!("CARGO_MANIFEST_DIR"));
         let path=manifest.ancestors().map(|dir|dir.join("artifacts/application/live_models_v1/live77_xgboost/bundle.json")).find(|p|p.is_file()).expect("live77 bundle.json");

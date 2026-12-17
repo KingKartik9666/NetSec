@@ -216,6 +216,9 @@ pub(crate) struct GlyphAtlas {
     raster_glyphs: IntMap<RasterGlyphKey, Option<RasterGlyphAllocation>>,
 }
 
+/// NetSec patch: the tallest atlas [`GlyphAtlas::renewed`] starts with (8192 x 512 RGBA is 16 MiB).
+const RENEWED_MAX_ROWS: usize = 512;
+
 impl GlyphAtlas {
     pub fn new(options: TextOptions) -> Self {
         // NetSec patch: 128 rows instead of 32. Every window shows the home page, whose text alone grows the atlas to
@@ -234,11 +237,13 @@ impl GlyphAtlas {
         }
     }
 
-    /// NetSec patch: a new, empty atlas for `options`, as tall as this one, so starting over (new options, as a theme
-    /// change brings, or a full atlas) neither shrinks the texture nor grows it back step by step. The texture keeps its
-    /// size, so the painter can rewrite it in place instead of allocating a new one.
+    /// NetSec patch: a new, empty atlas for `options` (a theme change brings new options), sized for the rows this one
+    /// actually used, so the text on screen fits without growing back step by step. In the usual case that is this
+    /// atlas's own height, so the painter can rewrite the texture in place instead of allocating a new one. The height
+    /// is capped at [`RENEWED_MAX_ROWS`], so a one-off spike (a zoom, a high-DPI monitor) is not kept for the session.
     pub fn renewed(&self, options: TextOptions) -> Self {
-        let mut renewed = Self::with_height(options, self.atlas.resolution()[1]);
+        let height = self.atlas.used_rows().next_power_of_two().clamp(128, RENEWED_MAX_ROWS);
+        let mut renewed = Self::with_height(options, height.min(self.atlas.resolution()[1]));
         renewed.atlas.reuse_texture_of(&self.atlas);
         renewed
     }
@@ -268,7 +273,8 @@ impl GlyphAtlas {
     ///
     /// Anything holding a [`UvRect`] into the old atlas (e.g. a cached galley) is now stale.
     pub fn clear(&mut self) {
-        *self = self.renewed(*self.atlas.options());
+        // NetSec patch: a full atlas is mostly churn, so start again small (as upstream does) rather than renew it.
+        *self = Self::new(*self.atlas.options());
     }
 
     /// Forget what the [`GlyphRasterizer`]s produced, e.g. because they were replaced.
@@ -421,5 +427,41 @@ impl GlyphAtlas {
             min: [glyph_pos.0 as u16, glyph_pos.1 as u16],
             max: [(glyph_pos.0 + width) as u16, (glyph_pos.1 + height) as u16],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> TextOptions {
+        TextOptions {
+            max_texture_side: 8192,
+            ..Default::default()
+        }
+    }
+
+    /// NetSec patch: a renewed atlas is as tall as the rows the old one used need (a power of two, at most 512), and a
+    /// cleared one starts small again.
+    #[test]
+    fn renewed_height_follows_the_rows_used_within_a_cap() {
+        let small = GlyphAtlas::new(options());
+        assert_eq!(small.atlas.resolution()[1], 128);
+        assert_eq!(small.renewed(options()).atlas.resolution()[1], 128, "same size, so the texture is reused");
+
+        let mut glyphs = GlyphAtlas::new(options());
+        while glyphs.atlas.used_rows() < 300 {
+            glyphs.atlas.allocate((8000, 20));
+        }
+        assert_eq!(glyphs.renewed(options()).atlas.resolution()[1], 512);
+
+        while glyphs.atlas.used_rows() < 2000 {
+            glyphs.atlas.allocate((8000, 20));
+        }
+        assert!(glyphs.atlas.resolution()[1] >= 2048);
+        assert_eq!(glyphs.renewed(options()).atlas.resolution()[1], 512, "a spike is not kept");
+
+        glyphs.clear();
+        assert_eq!(glyphs.atlas.resolution()[1], 128);
     }
 }

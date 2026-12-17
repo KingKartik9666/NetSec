@@ -57,6 +57,15 @@ jobs:
       - name: Build the desktop app (NetSec.exe, debug)
         run: cargo build --locked -p netsec-desktop
 
+      # Without NETSEC_SETUP_PAYLOAD the build embeds an empty payload description: this checks that the installer
+      # compiles. The release installer is built on the build PC (tools/build_native_desktop.py --installer), where
+      # the local-only package it describes exists.
+      - name: Build the online installer (NetSec-Setup.exe, debug, no payload)
+        run: cargo build --locked -p netsec-setup
+
+      - name: Test netsec-setup (all tests)
+        run: cargo test --locked -p netsec-setup
+
       - name: Test netsec-core and netsec-explain (all tests)
         run: cargo test --locked -p netsec-core -p netsec-explain
 

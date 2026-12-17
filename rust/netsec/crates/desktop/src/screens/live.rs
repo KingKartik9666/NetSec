@@ -361,7 +361,7 @@ fn plain_english(ui:&mut Ui,t:&Theme,state:&mut State,selected:Option<&Value>,cx
 #[cfg(debug_assertions)]
 fn demo_status(state:&mut State,cx:&Cx)->bool{
     if std::env::var("NETSEC_DEV_DEMO").ok().as_deref()!=Some("live-fixture"){return false;}
-    let path=cx.bridge.app.root.join("rust/netsec/web/tests/fixtures/live77_status.json");
+    let path=cx.bridge.app.root.join("rust/netsec/crates/desktop/src/logic/testdata/live77_status.json");
     let Some(fixture)=std::fs::read(&path).ok().and_then(|bytes|serde_json::from_slice::<Value>(&bytes).ok()) else{return false};
     state.status=fixture["scored_recon_scan"].clone();
     true

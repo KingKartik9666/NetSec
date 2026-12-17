@@ -80,7 +80,8 @@ struct DependentFontData<'a> {
 const MAX_HINTING_INSTANCES: usize = 8;
 
 /// NetSec patch: the instance configured for `size`, `location` and `target`, moved to the front of `instances`.
-/// Reuses the least recently used one once the list is full. `None` if the font cannot be hinted at those settings.
+/// Reuses the least recently used one once the list is full. `None` only when a new instance cannot be created; the
+/// caller then draws the glyph unhinted.
 fn hinting_instance<'i>(
     instances: &'i mut Vec<skrifa::outline::HintingInstance>,
     outline_glyphs: &skrifa::outline::OutlineGlyphCollection<'_>,
@@ -101,11 +102,10 @@ fn hinting_instance<'i>(
         instances.insert(0, instance);
     } else {
         let mut instance = instances.pop()?;
-        let configured = instance.reconfigure(outline_glyphs, size, location, target).is_ok();
-        // Reconfiguring an instance in place leaves it unusable when it fails; drop it rather than keep a broken one.
-        if !configured {
-            return None;
-        }
+        // skrifa sets the size, location and target before running the font's programs, so an instance whose
+        // reconfigure fails is still at these settings with hinting off, and `DrawSettings::hinted` draws its glyphs
+        // unhinted. Keep it either way, as upstream does with its single instance.
+        let _ = instance.reconfigure(outline_glyphs, size, location, target);
         instances.insert(0, instance);
     }
     instances.first()
@@ -159,17 +159,17 @@ impl FontCell {
         self.with_dependent_mut(|_, font_data| {
             let outline = font_data.outline_glyphs.get(glyph_id)?;
 
-            if let Some(instances) = &mut font_data.hinting_instances {
-                let size = skrifa::instance::Size::new(metrics.scale);
-                let hinting_instance =
-                    hinting_instance(instances, &font_data.outline_glyphs, size, location, hinting_target)?;
+            let size = skrifa::instance::Size::new(metrics.scale);
+            // NetSec patch: a face that cannot be hinted at this size draws unhinted rather than leaving the glyph blank.
+            let hinted = font_data
+                .hinting_instances
+                .as_mut()
+                .and_then(|instances| hinting_instance(instances, &font_data.outline_glyphs, size, location, hinting_target));
+            if let Some(hinting_instance) = hinted {
                 let draw_settings = skrifa::outline::DrawSettings::hinted(hinting_instance, false);
                 outline.draw(draw_settings, &mut pen).ok()?;
             } else {
-                let draw_settings = skrifa::outline::DrawSettings::unhinted(
-                    skrifa::instance::Size::new(metrics.scale),
-                    location,
-                );
+                let draw_settings = skrifa::outline::DrawSettings::unhinted(size, location);
                 outline.draw(draw_settings, &mut pen).ok()?;
             }
 

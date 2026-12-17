@@ -2,7 +2,8 @@
 
 Source: the published crate `egui-wgpu` 0.38.0 from crates.io (https://crates.io/crates/egui-wgpu/0.38.0), licensed
 MIT OR Apache-2.0: `LICENSE-MIT` and `LICENSE-APACHE` here are the texts from the egui repository at tag 0.38.0. Upstream: https://github.com/emilk/egui. Used through `[patch.crates-io]` in
-`rust/netsec/Cargo.toml`. Every changed line is marked `NetSec patch`; all other files are byte-for-byte 0.38.0.
+`rust/netsec/Cargo.toml`. Each changed function or block carries a `NetSec patch` comment, and the files and items
+named below are the complete list; all other files are byte-for-byte 0.38.0.
 
 NetSec takes a screenshot of its own window (`ViewportCommand::Screenshot`) at every page change and every Modern
 theme change. The outgoing page fades over the new one, and the theme spreads out from the button. These patches
@@ -24,13 +25,15 @@ take the work of a capture and of large texture updates off the render thread. R
    - eframe counts that time as "vsync", so it did not show in `frame.info().cpu_usage`.
    - The conversion now runs on a short-lived thread named `egui-wgpu-capture`, falling back to inline if the thread
      cannot start. wasm32 still converts inline.
-   - The swizzle uses `chunks_exact(4)`, so it vectorizes.
+   - The swizzle has one loop per surface layout (RGBA, BGRA) with literal channel positions in `chunks_exact(4)`,
+     so it needs no bounds checks. (An earlier version passed the positions as runtime indices, which did not
+     vectorize.)
 3. **Same-size full texture updates written in place** (`src/renderer.rs`, `update_texture`). A full `ImageDelta`
    the same size, with the same options, as the existing texture is written into that texture. Upstream allocated a
    new one each time.
    - A new allocation took up to 15 ms when the GPU allocator had to reserve a new block.
-   - This also lets the vendored epaint patch 6 send partial deltas to the existing font texture after a theme
-     change.
+   - It is independent of the vendored epaint: epaint's patch 6 sends partial deltas, which upstream already writes
+     into the existing texture.
 4. **Capture pipeline built ahead of time** (`src/winit.rs`, `Painter::capture_warm`). The screenshot render pipeline
    (shader compilation) was built on the first capture and stalled that frame by about 8 ms. It is now built on a
    thread, `egui-wgpu-capture-init`, when the device is created. The first capture takes it, if it targets the same
@@ -51,7 +54,9 @@ Conditions:
 | Readback buffer per capture | new 5.8 MB buffer | reused |
 | Full re-upload of an existing same-size texture | new texture, 2-15 ms | write only |
 
-Together with the app's own changes, the worst CPU frame of a page change dropped:
+Together with the app's own changes, the worst CPU frame of a page change dropped. These are eframe's
+`frame.info().cpu_usage`, which leaves out time spent waiting inside `Queue::submit` (eframe counts it as vsync), so
+they do not show waits on locks a worker thread holds:
 
 | Page change | Before | After |
 |---|---|---|
@@ -71,4 +76,4 @@ On an egui upgrade, check each item in the new egui-wgpu:
 
 Copy the new crate here and re-apply only the patches that are still needed. Then check, in the running app, page
 changes, the Modern theme spread and the Legacy cross-fade (`--devshots`). If none are needed, delete this folder and
-its `[patch.crates-io]` line. Upgrade together with the vendored epaint (see its patch 6).
+its `[patch.crates-io]` line. The vendored epaint can be upgraded separately.

@@ -162,11 +162,9 @@ impl Uploader{
         let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("netsec-theme-spread"),size:extent(pw,ph),mip_level_count:1+chain.len() as u32,
             sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba8Unorm,
             usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
-        let all=std::iter::once((&*base,pw,ph)).chain(chain.iter().map(|(data,w,h)|(data.as_slice(),*w,*h)));
-        for (level,(data,w,h)) in all.enumerate(){
-            queue.write_texture(wgpu::TexelCopyTextureInfo{texture:&texture,mip_level:level as u32,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},data,
-                wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(4*w as u32),rows_per_image:Some(h as u32)},extent(w,h));
-        }
+        // Every level through one staging buffer the worker fills itself (see `native_texture::fill`).
+        let all:Vec<crate::native_texture::Level<'_>>=std::iter::once((&*base,pw,ph)).chain(chain.iter().map(|(data,w,h)|(data.as_slice(),*w,*h))).collect();
+        crate::native_texture::fill(device,queue,&texture,&all);
         let view=texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("netsec-theme-spread"),layout:&self.layout,entries:&[
             wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&view)},

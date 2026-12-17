@@ -360,8 +360,11 @@ mod worker{
                     if let Ok(mut state)=shared.state.lock(){state.shot=Some(Shot{image,monitor:live.rect,epoch:live.epoch});}
                     // One pass: a zero delay (`request_repaint`) makes egui run a second, identical pass after it.
                     ctx.request_repaint_after(Duration::from_millis(1));
+                    // `done` is the blur of the image on screen: a dropped read leaves it, so slow slider steps add up
+                    // until they pass the tolerance instead of each being forgiven.
+                    done=Some(want.sigma);
                 }
-                (fresh,done)=(false,Some(want.sigma));
+                fresh=false;
                 // Reads keep to the asked rate even while the slider moves (every move changes the request); full-size
                 // work, for a light blur, is the costliest and never comes faster than every 66 ms.
                 next_read=now+if level==0{want.every.max(Duration::from_millis(66))}else{want.every};

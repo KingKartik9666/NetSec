@@ -222,9 +222,10 @@ impl CaptureState {
         let format = self.texture.format();
         let tex_extent = self.texture.size();
         let padding = self.padding;
-        let to_rgba = match format {
-            wgpu::TextureFormat::Rgba8Unorm => [0, 1, 2, 3],
-            wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
+        // NetSec patch: which of the two layouts, rather than the channel positions as runtime indices (see `read_mapped`).
+        let bgra = match format {
+            wgpu::TextureFormat::Rgba8Unorm => false,
+            wgpu::TextureFormat::Bgra8Unorm => true,
             _ => {
                 log::error!(
                     "Screen can't be captured unless the surface format is Rgba8Unorm or Bgra8Unorm. Current surface format is {format:?}"
@@ -248,7 +249,7 @@ impl CaptureState {
             // NetSec patch: the callback runs inside `Queue::submit` or `Device::poll` on the render thread, where
             // converting a window of pixels took 2.5-3.5 ms; a worker thread does it instead.
             let read = move || {
-                if read_mapped(&buffer, tex_extent, padding, to_rgba, callbacks) {
+                if read_mapped(&buffer, tex_extent, padding, bgra, callbacks) {
                     busy.store(false, Ordering::Release);
                 }
             };
@@ -285,7 +286,7 @@ fn read_mapped(
     buffer: &wgpu::Buffer,
     tex_extent: wgpu::Extent3d,
     padding: BufferPadding,
-    to_rgba: [usize; 4],
+    bgra: bool,
     callbacks: Vec<ScreenshotCallback>,
 ) -> bool {
     let mapped_range = match buffer.slice(..).get_mapped_range() {
@@ -296,13 +297,15 @@ fn read_mapped(
         }
     };
     let mut pixels = Vec::with_capacity((tex_extent.width * tex_extent.height) as usize);
-    let [r, g, b, a] = to_rgba;
     for padded_row in mapped_range.chunks(padding.padded_bytes_per_row as usize) {
         let row = &padded_row[..padding.unpadded_bytes_per_row as usize];
-        // Fixed-size chunks with constant channel positions let the compiler vectorize the swizzle.
-        pixels.extend(row.chunks_exact(4).map(|color| {
-            epaint::Color32::from_rgba_premultiplied(color[r], color[g], color[b], color[a])
-        }));
+        // One loop per layout with literal channel positions: with runtime indices each byte was a bounds-checked
+        // gather; literal ones in fixed-size chunks need no checks and leave the loop to the vectorizer.
+        if bgra {
+            pixels.extend(row.chunks_exact(4).map(|c| epaint::Color32::from_rgba_premultiplied(c[2], c[1], c[0], c[3])));
+        } else {
+            pixels.extend(row.chunks_exact(4).map(|c| epaint::Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])));
+        }
     }
     drop(mapped_range);
     buffer.unmap();

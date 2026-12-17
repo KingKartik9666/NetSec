@@ -1,11 +1,13 @@
 # Release build of the native Windows app (crates/desktop -> NetSec.exe).
 #
 # This workflow ONLY builds NetSec.exe and uploads it, with its SHA-256, as a workflow artifact that expires.
-# It does not create, draft or publish a GitHub release, and it does not build an installer: packaging waits
-# for the owner's decision on the setup.exe installer. Publishing stays a manual, reviewed step.
+# It does not create, draft or publish a GitHub release. Publishing stays a manual, reviewed step.
 #
 # NetSec.exe alone is not a working installation: the exported models, the live77 bundle and the sealed
 # runtime_assets.json are local-only (not in Git) and are staged by tools/stage_native_app.py on the build PC.
+# For the same reason the installer is built there too: tools/build_native_desktop.py --installer packs the staged
+# app into NetSec-<version>-x64.zip.001... and builds NetSec-Setup-<version>.exe, which downloads and checks those
+# parts (docs/superpowers/specs/2026-12-17-setup-bootstrapper-design.md).
 name: Release build
 
 on:

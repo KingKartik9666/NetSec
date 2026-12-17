@@ -36,7 +36,7 @@ fn main(){
     }
     if !platform::single_instance(){return;}
     let usage=usage::record_launch(&paths::data_dir(),&usage::now_iso());
-    let icon=eframe::icon_data::from_png_bytes(include_bytes!("../../../../../framework/app/desktop/assets/icon.png")).ok();
+    let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok();
     let mut viewport=egui::ViewportBuilder::default().with_title("NetSec").with_app_id("NetSec")
         .with_inner_size([1480.0,980.0]).with_min_inner_size([760.0,620.0]).with_decorations(false).with_resizable(true)
         // Created transparent so the Modern look can switch on live; the Legacy look paints every pixel opaque.
@@ -52,13 +52,13 @@ fn main(){
 /// The renderer. DirectX 12 with the DirectComposition swap chain is the one Windows path that presents with alpha,
 /// so the see-through Modern look needs it. Only DirectX 12 is opened: Windows 10 and 11 always offer it, at worst on
 /// the built-in software adapter (WARP), and also starting the Vulkan and OpenGL drivers cost about 0.3 s and 40 MB
-/// at every launch for adapters that were never chosen. Only Direct3D 12 is compiled in (desktop Cargo.toml), so
-/// `WGPU_BACKEND` can narrow the choice (`dx12`) but cannot bring the others back.
+/// at every launch for adapters that were never chosen. Only Direct3D 12 is compiled in (desktop Cargo.toml), so a
+/// `WGPU_BACKEND` set for other wgpu programs (say `vulkan`) is ignored rather than leaving no backend at all.
 /// (winit allows one event loop per process, so the choice is made here, among all adapters, not by retrying.)
 fn renderer()->eframe::egui_wgpu::WgpuConfiguration{
     use eframe::{egui_wgpu,wgpu};
     let mut setup=egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    setup.instance_descriptor.backends=wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+    setup.instance_descriptor.backends=wgpu::Backends::DX12;
     setup.instance_descriptor.backend_options.dx12.presentation_system=wgpu::Dx12SwapchainKind::DxgiFromVisual;
     let preferred=default_gpu();
     setup.native_adapter_selector=Some(std::sync::Arc::new(move|adapters:&[wgpu::Adapter],surface:Option<&wgpu::Surface<'_>>|{

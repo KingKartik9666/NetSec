@@ -181,6 +181,11 @@ impl TextureAtlas {
         self.image.resolution()
     }
 
+    /// NetSec patch: rows holding allocations, padding row included.
+    pub fn used_rows(&self) -> usize {
+        (self.cursor.1 + self.row_height + PADDING).min(self.image.height())
+    }
+
     /// Returns the locations and sizes of pre-rasterized discs (filled circles) in this atlas.
     pub fn prepared_discs(&self) -> Vec<PreparedDisc> {
         let resolution = self.resolution();

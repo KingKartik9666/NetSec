@@ -624,9 +624,11 @@ impl eframe::App for NetSecApp{
 
     fn on_exit(&mut self){
         #[cfg(debug_assertions)]if let Some(log)=&mut self.frames{log.write();}
-        // Saves asked earlier land first (they run in order), then the slider's last position.
-        prefs::flush(Duration::from_secs(2));
-        if self.glass_changed.take().is_some(){let _=prefs::save_glass(&self.data,self.glass);}
+        // The slider's last position joins the queue, so every write stays on the one ordered writer (two writers would
+        // share the staging file). Each save retries for up to 2.1 s while something holds the file, so the wait covers
+        // two held saves before the process exit ends the writer.
+        if self.glass_changed.take().is_some(){let (data,glass)=(self.data.clone(),self.glass);prefs::later(move||{let _=prefs::save_glass(&data,glass);});}
+        prefs::flush(Duration::from_millis(4500));
         if let Some(pack)=&self.pack{pack.suspend(Duration::from_secs(2));}
         if let Some(bridge)=&self.bridge{netsec_runtime::service::shutdown(&bridge.app);}
     }

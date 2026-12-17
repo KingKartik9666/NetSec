@@ -46,3 +46,10 @@ evaluation/test_research_data.py
 # rust/netsec/Cargo.toml. Source, license texts and NETSEC_PATCH.md only; reviewed: no binaries or data.
 rust/netsec/vendor/epaint/
 rust/netsec/vendor/egui-wgpu/
+# NetSec 0.7 online installer (17 Dec 2026): the setup bootstrapper crate, the release packer and its tests, the design
+# and the release notes. Source and text only; reviewed: no binaries or data.
+rust/netsec/crates/setup/
+tools/pack_native_release.py
+evaluation/test_pack_native_release.py
+docs/superpowers/specs/2026-12-17-setup-bootstrapper-design.md
+docs/UPDATES_0.7.0.md
