@@ -88,7 +88,7 @@ def prepare(source: Path, output: Path, artifacts: Path, train_cap=120000, eval_
         missing.update({k: int(v) for k, v in frame.isna().sum().items()})
         numeric = frame[features].apply(pd.to_numeric, errors="raise")
         infinite.update({k: int(v) for k, v in np.isinf(numeric).sum().items()})
-        values = numeric.to_numpy(dtype=np.float32)
+        values = numeric.to_numpy(dtype=np.float32, copy=True)  # writable under pandas 3 copy-on-write
         values[~np.isfinite(values)] = np.nan
         # Canonical NaN and signed-zero representations for stable equality hashes.
         values[values == 0] = 0

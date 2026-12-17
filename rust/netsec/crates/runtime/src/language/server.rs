@@ -1,10 +1,11 @@
 //! One loopback `llama-server` child: verified pins, lazy start, GPU first with CPU fallback, idle unload.
 //!
-//! Nothing is executed before the background pass (started by `new`) has hashed the GGUF and every
-//! server file against its pin. The child stays inside the runtime's KILL_ON_JOB_CLOSE job by inheritance
+//! Nothing is executed before the background pass has hashed the GGUF and every server file against its pin.
+//! The pass starts on `verify_soon` (the desktop calls it once launch has settled; the HTTP service at once) or on
+//! the first `warm`, `wait_verified` or start, and runs at background priority until someone waits on it. The child stays inside the runtime's KILL_ON_JOB_CLOSE job by inheritance
 //! (`process_tree::own_descendants`); `stop`, idle unload and `Drop` also kill it explicitly.
 pub use super::Device;
-use crate::{application::{hash_file,read_json},assets::CUDA};
+use crate::{application::read_json,assets::CUDA};
 use serde_json::{Value,json};
 use std::{collections::BTreeMap,io::{Read,Write},net::{Shutdown,SocketAddr,TcpListener,TcpStream},path::{Path,PathBuf},process::{Child,Command,Stdio},
     sync::{Arc,Condvar,Mutex,MutexGuard,Weak,atomic::{AtomicBool,AtomicUsize,Ordering::{Acquire,Release,SeqCst}},mpsc},thread,time::{Duration,Instant}};
@@ -38,18 +39,17 @@ const LIVE:Timing=Timing{first_token:Duration::from_secs(15),total:Duration::fro
 enum Integrity{Pending,Ready(Vec<Launch>),Failed(String)}
 struct Running{child:Child,device:Device,port:u16,key:String,healthy:bool}
 impl Drop for Running{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
-struct Inner{integrity:Mutex<Integrity>,verified:Condvar,running:Mutex<Option<Running>>,starting:Mutex<()>,timing:Timing,spawns:AtomicUsize,active:AtomicUsize,last_use:Mutex<Instant>,closed:AtomicBool,warming:AtomicBool}
+struct Inner{integrity:Mutex<Integrity>,verified:Condvar,root:Mutex<Option<PathBuf>>,pass:std::sync::Once,urgent:AtomicBool,running:Mutex<Option<Running>>,starting:Mutex<()>,timing:Timing,spawns:AtomicUsize,active:AtomicUsize,last_use:Mutex<Instant>,closed:AtomicBool,warming:AtomicBool}
 pub struct LlamaServer{inner:Arc<Inner>}
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{m.lock().unwrap_or_else(|e|e.into_inner())}
 impl LlamaServer {
-    /// Starts the one-per-process background hash pass; the server itself starts lazily (or on `warm`).
-    pub fn new(root:PathBuf)->Self{
-        let server=Self::scripted(Integrity::Pending,LIVE);let weak=Arc::downgrade(&server.inner);
-        thread::spawn(move||{let result=verify_pins(&root);if let Some(inner)=weak.upgrade(){inner.set(match result{Ok(l)=>Integrity::Ready(l),Err(e)=>Integrity::Failed(e)});}});
-        server
-    }
+    /// A server whose one-per-process hash pass waits for `verify_soon` (or first use); the child starts lazily (or on `warm`).
+    pub fn new(root:PathBuf)->Self{let server=Self::scripted(Integrity::Pending,LIVE);*lock(&server.inner.root)=Some(root);server}
+    /// Starts the background hash pass if it has not started yet. Hashing about 3 GB costs about 2 CPU-seconds, so the
+    /// desktop calls this once launch has settled rather than during the boot animation.
+    pub fn verify_soon(&self){self.inner.verify_soon()}
     fn scripted(integrity:Integrity,timing:Timing)->Self{
-        let inner=Arc::new(Inner{integrity:Mutex::new(integrity),verified:Condvar::new(),running:Mutex::new(None),starting:Mutex::new(()),timing,spawns:AtomicUsize::new(0),active:AtomicUsize::new(0),last_use:Mutex::new(Instant::now()),closed:AtomicBool::new(false),warming:AtomicBool::new(false)});
+        let inner=Arc::new(Inner{integrity:Mutex::new(integrity),verified:Condvar::new(),root:Mutex::new(None),pass:std::sync::Once::new(),urgent:AtomicBool::new(false),running:Mutex::new(None),starting:Mutex::new(()),timing,spawns:AtomicUsize::new(0),active:AtomicUsize::new(0),last_use:Mutex::new(Instant::now()),closed:AtomicBool::new(false),warming:AtomicBool::new(false)});
         let weak=Arc::downgrade(&inner);thread::spawn(move||idle_watcher(weak,timing.tick));
         LlamaServer{inner}
     }
@@ -74,6 +74,12 @@ impl LlamaServer {
     /// `language::status` plus the background hash result; a failed pass is an integrity error, never a silent fallback.
     pub fn status(&self,root:&Path)->Value{
         let mut status=super::status(root,self.device());
+        // A missing GGUF is an uninstalled language pack (offered on the loading screen), not an integrity failure.
+        if super::installed(root).and_then(|m|m.path(root)).is_ok_and(|p|!p.exists()){
+            status["integrity"]=json!("not_installed");status["status"]=json!("unavailable");
+            status["reason"]=json!("The language pack is not installed. Restart NetSec to download it; model results and XAI evidence remain available.");
+            return status;
+        }
         match &*lock(&self.inner.integrity){
             Integrity::Pending=>status["integrity"]=json!("verifying"),
             Integrity::Ready(_)=>status["integrity"]=json!("verified"),
@@ -90,14 +96,27 @@ fn idle_watcher(weak:Weak<Inner>,tick:Duration){loop{
 }}
 impl Inner {
     fn set(&self,integrity:Integrity){*lock(&self.integrity)=integrity;self.verified.notify_all();}
-    fn wait_verified(&self,timeout:Duration)->MutexGuard<'_,Integrity>{
+    /// Spawns the hash pass once. It runs in Windows background mode (low CPU, I/O and memory priority) so the 3 GB it
+    /// reads neither competes with the interface nor pushes other programs' pages out of the file cache; a waiter ends that.
+    fn verify_soon(self:&Arc<Self>){self.pass.call_once(||{
+        let Some(root)=lock(&self.root).take() else{return};let weak=Arc::downgrade(self);
+        let spawned=thread::Builder::new().name("netsec-llm-verify".into()).spawn(move||{
+            let mut quiet=Quiet::begin(weak.clone());
+            let result=verify_pins_with(&root,&mut |path|quiet.hash(path));drop(quiet);
+            if let Some(inner)=weak.upgrade(){inner.set(match result{Ok(l)=>Integrity::Ready(l),Err(e)=>Integrity::Failed(e)});}
+        });
+        if let Err(e)=spawned{self.set(Integrity::Failed(format!("cannot start the verification pass: {e}")));}
+    });}
+    fn wait_verified(self:&Arc<Self>,timeout:Duration)->MutexGuard<'_,Integrity>{
+        self.urgent.store(true,Release);self.verify_soon();
         let deadline=Instant::now()+timeout;let mut integrity=lock(&self.integrity);
         while matches!(*integrity,Integrity::Pending)&&!self.closed.load(Acquire){let left=deadline.saturating_duration_since(Instant::now());if left.is_zero(){break;}integrity=self.verified.wait_timeout(integrity,left).unwrap_or_else(|e|e.into_inner()).0;}
         integrity
     }
     fn stop(&self){lock(&self.running).take();}
     /// Reuses a healthy child or starts one, GPU first; nothing runs before the background pass has succeeded.
-    fn start(&self)->Result<(Device,u16,String),String>{
+    fn start(self:&Arc<Self>)->Result<(Device,u16,String),String>{
+        self.urgent.store(true,Release);self.verify_soon();
         let _starting=lock(&self.starting);
         if self.closed.load(Acquire){return Err("Language server is shut down".into());}
         {let mut running=lock(&self.running);if let Some(r)=running.as_mut(){if r.healthy&&matches!(r.child.try_wait(),Ok(None)){return Ok((r.device,r.port,r.key.clone()));}}*running=None;}
@@ -239,11 +258,12 @@ fn healthy(port:u16)->bool{
 /// The one background pass: hashes the GGUF (against model.json and any sealed digest) and every server file
 /// against its pin. The CPU closure is pinned by the runtime_assets.json seal; the CUDA closure by its sealed
 /// "background" digests or, in a dev tree, by release.json. An unpinned closure is unavailable; a pinned file that differs fails the pass.
-fn verify_pins(root:&Path)->Result<Vec<Launch>,String>{
+#[cfg(test)]fn verify_pins(root:&Path)->Result<Vec<Launch>,String>{verify_pins_with(root,&mut crate::application::hash_file)}
+fn verify_pins_with(root:&Path,hash:&mut dyn FnMut(&Path)->Result<String,String>)->Result<Vec<Launch>,String>{
     let model=super::installed(root)?;let gguf=model.path(root)?;
     let sealed:BTreeMap<String,String>=read_json(&root.join("runtime_assets.json"),1024*1024).map(|m|m["files"].as_array().into_iter().flatten()
         .filter_map(|e|Some((e["path"].as_str()?.to_string(),e["sha256"].as_str()?.to_string()))).collect()).unwrap_or_default();
-    let digest=hash_file(&gguf).map_err(|e|format!("Language model cannot be read: {e}"))?;
+    let digest=hash(&gguf).map_err(|e|format!("Language model cannot be read: {e}"))?;
     if digest!=model.sha256{return Err("Language model differs from its pinned digest in artifacts/llm/model.json".into());}
     if sealed.get(&format!("artifacts/llm/{}",model.file)).is_some_and(|s|*s!=digest){return Err("Language model differs from its sealed package digest".into());}
     let gguf=gguf.to_string_lossy().into_owned();
@@ -251,11 +271,37 @@ fn verify_pins(root:&Path)->Result<Vec<Launch>,String>{
     let args=|extra:&[&str]|["-m",&gguf,"--host","{host}","--port","{port}","-c","4096","-np","1","--cache-ram",&cache].into_iter().chain(extra.iter().copied()).chain(["--no-webui","--offline"]).map(String::from).collect::<Vec<_>>();
     let mut launches=Vec::new();
     // `--device CUDA0` makes a CUDA build without a usable GPU fail (and fall back) instead of running on CPU labelled as GPU.
-    if model.device()==Device::Gpu{if let Some(program)=closure(root,CUDA,&sealed,true)?{launches.push(Launch{device:Device::Gpu,program,args:args(&["-ngl","99","--device","CUDA0"]),host:HOST.into(),port:None,health:Duration::from_secs(8)});}}
-    if let Some(program)=closure(root,CPU,&sealed,false)?{launches.push(Launch{device:Device::Cpu,program,args:args(&["-ngl","0","-t","8"]),host:HOST.into(),port:None,health:Duration::from_secs(20)});}
+    if model.device()==Device::Gpu{if let Some(program)=closure(root,CUDA,&sealed,true,hash)?{launches.push(Launch{device:Device::Gpu,program,args:args(&["-ngl","99","--device","CUDA0"]),host:HOST.into(),port:None,health:Duration::from_secs(8)});}}
+    if let Some(program)=closure(root,CPU,&sealed,false,hash)?{launches.push(Launch{device:Device::Cpu,program,args:args(&["-ngl","0","-t","8"]),host:HOST.into(),port:None,health:Duration::from_secs(20)});}
     if launches.is_empty(){return Err("No pinned llama-server runtime is installed".into());}
     Ok(launches)
 }
+/// The hash pass's priority guard: background mode from `begin` until a waiter marks the server urgent; the pass
+/// stops early when the server is dropped or shut down.
+struct Quiet{inner:Weak<Inner>,background:bool,buffer:Vec<u8>}
+impl Quiet{
+    fn begin(inner:Weak<Inner>)->Self{Quiet{inner,background:background(true),buffer:vec![0;1<<20]}}
+    /// SHA-256 of one file, 1 MiB at a time, checking between reads whether to leave background mode or stop.
+    fn hash(&mut self,path:&Path)->Result<String,String>{
+        use sha2::{Digest,Sha256};
+        let mut file=std::fs::File::open(path).map_err(|e|e.to_string())?;let mut digest=Sha256::new();
+        loop{
+            match self.inner.upgrade(){None=>return Err("stopped".into()),Some(inner)=>{
+                if inner.closed.load(Acquire){return Err("stopped".into());}
+                if self.background&&inner.urgent.load(Acquire){self.background=!background(false);}}}
+            let n=file.read(&mut self.buffer).map_err(|e|e.to_string())?;if n==0{break;}digest.update(&self.buffer[..n]);
+        }
+        Ok(format!("{:x}",digest.finalize()))
+    }
+}
+impl Drop for Quiet{fn drop(&mut self){if self.background{background(false);}}}
+/// Enters (true) or leaves (false) Windows background processing mode for the calling thread; true when the call succeeded.
+#[cfg(windows)]fn background(on:bool)->bool{
+    use windows_sys::Win32::System::Threading::{GetCurrentThread,SetThreadPriority,THREAD_MODE_BACKGROUND_BEGIN,THREAD_MODE_BACKGROUND_END};
+    // SAFETY: GetCurrentThread returns a pseudo-handle for this thread; the call changes only this thread's priority.
+    unsafe{SetThreadPriority(GetCurrentThread(),if on{THREAD_MODE_BACKGROUND_BEGIN}else{THREAD_MODE_BACKGROUND_END})!=0}
+}
+#[cfg(not(windows))]fn background(_:bool)->bool{false}
 /// Host-RAM cap (MiB) for llama-server's prompt cache; b11564 defaults to 8192 MiB, too much beside training jobs (Task 7 ruling 3).
 const CACHE_RAM_MIB:u32=1024;
 /// `NETSEC_LLM_CACHE_RAM` may only lower the cap: an integer 0..=1024 (0 turns the cache off); any other value is ignored.
@@ -264,7 +310,7 @@ fn cache_ram(value:Option<&str>)->u32{value.and_then(|v|v.trim().parse::<u32>().
 const OTHER_TOOLS:[&str;7]=["llama-batched-bench-impl.dll","llama-bench-impl.dll","llama-cli-impl.dll","llama-completion-impl.dll","llama-fit-params-impl.dll","llama-perplexity-impl.dll","llama-quantize-impl.dll"];
 /// Verifies `llama-server.exe` and every DLL beside it except `OTHER_TOOLS`: ggml's backend loader opens every
 /// `ggml-<backend>-*.dll` in the folder whatever its suffix, so any other DLL there can run inside the server.
-fn closure(root:&Path,folder:&str,sealed:&BTreeMap<String,String>,release:bool)->Result<Option<PathBuf>,String>{
+fn closure(root:&Path,folder:&str,sealed:&BTreeMap<String,String>,release:bool,hash:&mut dyn FnMut(&Path)->Result<String,String>)->Result<Option<PathBuf>,String>{
     let directory=root.join(folder);let server=directory.join("llama-server.exe");if !server.is_file(){return Ok(None);}
     let prefix=format!("{folder}/");
     let mut pins:BTreeMap<String,String>=sealed.iter().filter_map(|(p,d)|p.strip_prefix(&prefix).filter(|n|!n.contains('/')).map(|n|(n.to_string(),d.clone()))).collect();
@@ -281,7 +327,7 @@ fn closure(root:&Path,folder:&str,sealed:&BTreeMap<String,String>,release:bool)-
     }
     for name in &names{
         let Some(pin)=pins.get(name) else{return Err(format!("Language runtime file has no pin: {folder}/{name}"))};
-        if hash_file(&directory.join(name))?!=*pin{return Err(format!("Language runtime file differs from its pin: {folder}/{name}"));}
+        if hash(&directory.join(name))?!=*pin{return Err(format!("Language runtime file differs from its pin: {folder}/{name}"));}
     }
     Ok(Some(server))
 }
@@ -446,6 +492,15 @@ fn closure(root:&Path,folder:&str,sealed:&BTreeMap<String,String>,release:bool)-
     }
     fn scratch()->PathBuf{let mut r=[0u8;8];getrandom::fill(&mut r).unwrap();let p=std::env::temp_dir().join(format!("netsec-pins-{}",r.iter().map(|v|format!("{v:02x}")).collect::<String>()));std::fs::create_dir_all(&p).unwrap();p}
     fn put(root:&Path,relative:&str,bytes:&[u8])->String{let p=root.join(relative);std::fs::create_dir_all(p.parent().unwrap()).unwrap();std::fs::write(&p,bytes).unwrap();hash_file(&p).unwrap()}
+    #[test]fn missing_language_pack_is_not_installed_not_an_integrity_failure(){
+        let root=scratch();std::fs::create_dir_all(root.join("artifacts/llm")).unwrap();
+        std::fs::write(root.join("artifacts/llm/model.json"),json!({"name":"m","file":"m.gguf","sha256":"0".repeat(64),"prompt_template":"{system}{user}"}).to_string()).unwrap();
+        let server=LlamaServer::new(root.clone());assert!(!server.wait_verified(Duration::from_secs(5)),"no model, no verified pass");
+        let status=server.status(&root);assert_eq!(status["status"],"unavailable");assert_eq!(status["integrity"],"not_installed");
+        assert!(status["reason"].as_str().unwrap().contains("language pack is not installed"),"{status}");
+        put(&root,"artifacts/llm/m.gguf",b"damaged");let status=server.status(&root);assert_eq!(status["integrity"],"failed","a present but unverified file is still an integrity failure");
+        server.shutdown();std::fs::remove_dir_all(&root).unwrap();
+    }
     #[test]fn background_pass_checks_every_pin(){
         let root=scratch();let gpu="artifacts/rust_migration/phase1/llm/native-b11564-cuda";let cpu="artifacts/rust_migration/phase1/llm/native-b11564";
         let gguf=put(&root,"artifacts/llm/m.gguf",b"gguf");

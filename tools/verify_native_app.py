@@ -683,11 +683,14 @@ def verify_partial(binary,evidence,sample_id):
 
 def rust_pins(source=ROOT):
     """The live77 constants live/models.rs enforces, the display label live.rs model_label gives the id, and the Live
-    page caveat filter (liveView.ts); read from source so this check cannot drift from what the runtime pins."""
+    page caveat filter; read from source so this check cannot drift from what the runtime pins. The filter is the
+    native app's `is_caveat` (crates/desktop/src/logic/live.rs), whose doc comment states it as the regular expression
+    the removed React renderer used (liveView.ts until 0.7); a Rust test checks that the function matches like it."""
     runtime=source/"rust/netsec/crates/runtime/src"
     pins=dict(re.findall(r'^(?:pub )?const (\w+): [^=\n]+= "?([^";\n]*)"?;',(runtime/"live/models.rs").read_text(encoding="utf-8"),re.M))
     pins["label"]=re.search(r'models::LIVE77_MODEL_ID => Ok\("([^"]+)"\)',(runtime/"live.rs").read_text(encoding="utf-8")).group(1)
-    pins["caveat"]=re.search(r'export const caveat=/(.+)/i;',(source/"rust/netsec/web/src/liveView.ts").read_text(encoding="utf-8")).group(1)
+    desktop=(source/"rust/netsec/crates/desktop/src/logic/live.rs").read_text(encoding="utf-8")
+    pins["caveat"]=re.search(r'^/// `/(.+)/i`\r?\npub fn is_caveat\(',desktop,re.M).group(1)
     return pins
 
 

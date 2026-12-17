@@ -1,0 +1,291 @@
+# Continuous integration for the native Windows app (Rust workspace rust/netsec) and the Python checks.
+#
+# The repository deliberately holds source only. Exported models, the live77 bundle, the explainer's
+# red-team suite, training studies and the sealed runtime_assets.json are local-only (see .gitignore and
+# tools/delivery_paths.txt), so tests that read them cannot run here. Each such test is skipped BY NAME below,
+# with the reason; nothing is skipped silently and no test was edited. The lists were measured on 16 Dec 2026
+# by running these exact commands on a clean export of the repository (no artifacts/, no local data) with the
+# CI requirement set. When a skipped test's artifact becomes available, or a new test needs one, update the
+# list here. The full suites still run locally on the build PC, where the artifacts exist.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Must match rust/netsec/rust-toolchain.toml (the local toolchain: rustc 1.99.0, MSVC host).
+  RUST_TOOLCHAIN: 1.99.0-x86_64-pc-windows-msvc
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # CI has no GPU; the suite-wide guard (evaluation/conftest.py) then keeps every CUDA test skipped.
+  IMDAI_TESTS_CPU_ONLY: "1"
+
+jobs:
+  rust:
+    name: Rust (build + tests)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust/netsec
+    steps:
+      # Keep line endings exactly as committed (the runner's default converts text files to CRLF).
+      - name: Keep committed line endings
+        working-directory: .
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/netsec -> target
+
+      - name: Build the desktop app (NetSec.exe, debug)
+        run: cargo build --locked -p netsec-desktop
+
+      # Without NETSEC_SETUP_PAYLOAD the build embeds an empty payload description: this checks that the installer
+      # compiles. The release installer is built on the build PC (tools/build_native_desktop.py --installer), where
+      # the local-only package it describes exists.
+      - name: Build the online installer (NetSec-Setup.exe, debug, no payload)
+        run: cargo build --locked -p netsec-setup
+
+      - name: Test netsec-setup (all tests)
+        run: cargo test --locked -p netsec-setup
+
+      - name: Test netsec-core and netsec-explain (all tests)
+        run: cargo test --locked -p netsec-core -p netsec-explain
+
+      - name: Test netsec-models (one artifact-dependent test skipped)
+        run: |
+          skip=(
+            # Reads artifacts/training/class_merge_20261101/ (local training study, not in Git).
+            merge_matches_golden_vectors_and_decisions
+          )
+          args=(); for t in "${skip[@]}"; do args+=(--skip "$t"); done
+          cargo test --locked -p netsec-models -- --exact "${args[@]}"
+
+      - name: Test netsec-runtime (artifact-dependent tests skipped)
+        run: |
+          skip=(
+            # Read the real 77-class catalog, artifacts/application/native_models_v1/catalog.json (local export, not in Git).
+            chat::tests::gate_admits_every_catalog_name
+            chat::tests::gate_admits_questions_about_the_selected_method
+            language::evidence::tests::part_one_templates_name_this_result
+            language::evidence::tests::preset_templates_translate_the_recorded_evidence
+            language::explain::tests::a_failing_part_falls_back_to_its_own_template
+            language::explain::tests::bare_prediction_is_dropped_from_part_one
+            language::explain::tests::follow_ups_follow_the_method_preset
+            language::explain::tests::generic_part_one_sentence_falls_back_to_its_template
+            language::explain::tests::initial_explanation_follows_the_preset_for_every_method
+            language::explain::tests::initial_parts_stop_at_their_sentence_limit
+            language::explain::tests::method_definitions_are_never_shown_in_any_part
+            language::explain::tests::no_selected_xai_never_calls_the_model
+            language::explain::tests::prompt_is_presets_md_verbatim_for_every_method
+            language::explain::tests::repeated_sentences_are_shown_once
+            language::explain::tests::task_teaches_class_wording_the_verifier_accepts
+            language::explain::tests::task_teaches_each_method_its_faithfulness_limits
+            language::explain::tests::unavailable_model_templates_both_parts_once
+            language::packet::tests::anchors_packet_records_rule_condition_precision_and_coverage
+            language::packet::tests::counterfactual_packet_records_from_to_changes_and_new_class
+            language::packet::tests::lime_packet_records_local_fit_and_no_caveats
+            language::verify::tests::action_advice_is_rejected
+            language::verify::tests::actor_and_evasion_wording_is_rejected
+            language::verify::tests::ale_effects_are_not_changes_or_causes
+            language::verify::tests::anchor_and_lime_statistics_pair_only_with_their_own_words
+            language::verify::tests::anchors_facts_are_allowed_and_invented_ones_fail
+            language::verify::tests::baseline_rejections_stay_rejected
+            language::verify::tests::claims_about_all_or_no_features_need_the_listed_qualifier
+            language::verify::tests::class_change_claims_need_a_recorded_counterfactual
+            language::verify::tests::correctness_judgements_are_rejected
+            language::verify::tests::counterfactual_change_is_never_framed_as_an_action
+            language::verify::tests::counterfactual_class_cue_needs_a_model_subject
+            language::verify::tests::counterfactual_class_needs_a_governing_change_cue
+            language::verify::tests::counterfactual_direction_is_read_against_each_change_and_the_score
+            language::verify::tests::counterfactual_facts_are_allowed_and_invented_ones_fail
+            language::verify::tests::counterfactual_groups_changed_together_without_a_direction
+            language::verify::tests::counterfactual_target_belongs_to_its_own_feature
+            language::verify::tests::host_action_claims_never_license_a_class_name
+            language::verify::tests::method_definitions_are_detected_in_every_part
+            language::verify::tests::owner_approved_hedges_never_license_claims_about_the_traffic
+            language::verify::tests::perfect_is_certainty_wording
+            language::verify::tests::permutation_is_signed_and_global
+            language::verify::tests::recorded_values_are_paired_with_their_own_fact
+            language::verify::tests::review3_probes_fail_and_base_rejections_stay_rejected
+            language::verify::tests::review_hostile_sentences_fail_as_under_the_base
+            language::verify::tests::round1_shown_unfaithful_sentences_fail
+            language::verify::tests::round3_probe_sentences_fail
+            language::verify::tests::shows_sentence_must_name_this_result
+            language::verify::tests::unsupported_anchor_is_never_called_supported
+            # Load the exported native models, artifacts/application/native_models_v1/ (local export, not in Git).
+            live::tests::live_chat_context_carries_the_live77_label_and_refuses_other_ids
+            service::tests::create_job_needs_exactly_one_input
+            service::tests::settings_reports_native_backend
+            service::tests::unknown_job_and_chat_are_refused
+            service::tests::unknown_mode_is_rejected
+            transport::tests::events_route_is_protected_and_streams
+            # Load the live77 bundle, artifacts/application/live_models_v1/live77_xgboost/ (local export, not in Git).
+            live::models::tests::approved_bundle_rejects_wrong_row_width
+            live::models::tests::golden_replay_matches_python_cpu_oracle
+            live::models::tests::live77_predict_and_shap_timing_is_logged
+            live::models::tests::predict_window_scores_the_projected_live77_row
+            live::models::tests::rejected_bundles_give_unavailable_json_without_substitute
+            live::tests::live_model_labels_are_explicit_and_other_ids_are_refused
+            live::tests::packets_windows_are_gated_at_ten_seconds_then_scored_by_live77
+          )
+          args=(); for t in "${skip[@]}"; do args+=(--skip "$t"); done
+          cargo test --locked -p netsec-runtime -- --exact "${args[@]}"
+
+      - name: Test netsec-desktop (artifact-dependent tests skipped)
+        run: |
+          # Debug builds keep the app's per-user data in a throwaway folder (never %APPDATA%\NetSec).
+          export NETSEC_DATA_DIR="$RUNNER_TEMP/netsec-data"
+          skip=(
+            # Boots the development runtime, which needs the sealed runtime_assets.json and the exported models
+            # at the repository root (local-only, written by tools/stage_native_app.py --seal-only).
+            boot::tests::development_runtime_boots_without_the_language_pack
+            # Reads the installed language pack manifest, artifacts/llm/model.json (local-only).
+            pack::tests::the_real_manifest_is_valid
+            # Read the live77 bundle, artifacts/application/live_models_v1/live77_xgboost/bundle.json, found by
+            # searching the folders above the crate (local-only; absent in a clone).
+            logic::live::tests::a_completed_verdict_shows_model_label_calibrated_after_merge_score_kind_and_the_merge
+            logic::live::tests::fixture_uses_the_sha_pinned_bundle_label_provenance_and_runtime_field_names
+            logic::live::tests::the_live_page_renders_the_live77_verdict_with_its_label_provenance_note_and_both_shap_targets
+            logic::live::tests::the_provenance_note_and_model_label_survive_the_caveat_filter_and_are_exempt_from_it
+          )
+          args=(); for t in "${skip[@]}"; do args+=(--skip "$t"); done
+          cargo test --locked -p netsec-desktop -- --exact "${args[@]}"
+
+  python:
+    name: Python (pytest evaluation)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep committed line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-app.txt
+            requirements-live.txt
+
+      # The lightweight CPU set: core + app inference + live monitoring helpers. The research stack
+      # (PyTorch, optuna, TabM, CTGAN, lime, llama-cpp) is not installed; tests that need it are listed below.
+      - name: Install requirements
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-app.txt -r requirements-live.txt
+
+      - name: pytest evaluation (local-only data and research-stack tests excluded)
+        run: |
+          ignore=(
+            # Import the research stack at module level (not in the CI requirement files).
+            evaluation/test_broad_live_loop.py          # optuna
+            evaluation/test_csv_v3_adapters_neural.py   # torch
+            evaluation/test_csv_v3_adapters_tabm.py     # torch
+            evaluation/test_csv_v3_runner.py            # optuna
+            evaluation/test_tabm_study.py               # torch
+            # Reads artifacts/application/native_models_v1/catalog.json at import (local export, not in Git).
+            evaluation/test_upgrades2.py
+          )
+          deselect=(
+            # Need the research stack (torch / optuna / lime), which the CI requirement files do not install.
+            evaluation/test_csv_redesign_runner.py::test_challenge_result_is_not_a_selection_metric
+            evaluation/test_csv_redesign_runner.py::test_family_configuration_preserves_true_seed_and_larger_csv_budget
+            evaluation/test_csv_redesign_runner.py::test_matched_comparison_requires_complete_same_seed_set
+            evaluation/test_csv_redesign_runner.py::test_path_boundary_rejects_outside_study
+            evaluation/test_csv_redesign_runner.py::test_representation_selection_rejects_accuracy_gain_with_macro_or_false_alarm_regression
+            evaluation/test_csv_redesign_runner.py::test_resumed_request_fingerprint_cannot_be_edited
+            evaluation/test_finish_models.py::test_final_bundle_replays_cpu_predictions_and_rejects_column_reordering
+            evaluation/test_finish_models.py::test_separated_encoding_matches_cpu_upstream_layout
+            evaluation/test_fix77.py::test_row_weights_leave_the_loss_unchanged_when_absent
+            evaluation/test_hybrid_hpo.py::test_combiner_resume_preserves_failed_record
+            evaluation/test_hybrid_hpo.py::test_parameter_spaces_affect_effective_recipes
+            evaluation/test_hybrid_hpo.py::test_tpe_request_recovery_is_exact
+            evaluation/test_hybrid_study.py::test_numeric_replay_reports_margin_changes_without_hiding_them
+            evaluation/test_hybrid_study.py::test_upstream_tabpack_forward_backward_and_serialization
+            evaluation/test_live_study.py::test_persistent_proposal_reuses_running_trial
+            evaluation/test_live_study.py::test_stop_and_budget_do_not_start_more_work
+            evaluation/test_migration_goldens.py::test_csv_goldens_cover_schema_versions_lists_nulls_and_errors
+            evaluation/test_migration_goldens.py::test_generation_is_reproducible_and_never_rewrites_existing_fixtures
+            evaluation/test_migration_goldens.py::test_lime_and_packet_fixture_use_actual_models_and_references
+            evaluation/test_migration_goldens.py::test_saved_models_reload_and_missing_routing_is_distinct_from_zero
+            evaluation/test_research_features.py::test_ctgan_requires_actual_cuda_backend_without_cpu_fallback
+            evaluation/test_study_supervisor.py::test_all_family_search_spaces_build_effective_model_configurations
+            evaluation/test_study_supervisor.py::test_hem_neighbor_replay_explicitly_stays_on_cpu
+            evaluation/test_study_supervisor.py::test_resume_reuses_persisted_trial_request
+            evaluation/test_study_supervisor.py::test_successive_halving_prunes_an_inferior_measured_curve
+            # Load the gitignored local model bundles under framework/models/ (four_models).
+            "evaluation/test_desktop.py::test_desktop_backend_serves_model_requests_until_parent_shutdown["
+            # Read the live77 training study, contract evidence and owner decisions (artifacts/training/live77_20261031_v1,
+            # artifacts/app_v0_6_20261102, artifacts/training/upgrades2_live_20261101_v1) or the CSV v3 experiment
+            # manifest (dataset/experiments/csv_v3_cascade_20261030_v1): all local-only.
+            evaluation/test_export_live77.py::test_bundle_matches_schema_spec_rules_and_decisions
+            evaluation/test_export_live77.py::test_bundle_provenance_is_honest_and_survives_the_live_caveat_filter
+            evaluation/test_export_live77.py::test_export_is_byte_stable_and_refuses_an_existing_folder
+            evaluation/test_export_live77.py::test_export_opens_only_validation_arrays_and_the_model
+            evaluation/test_export_live77.py::test_export_refuses_a_contract_whose_provenance_may_not_ship
+            evaluation/test_export_live77.py::test_golden_accuracy_replays_result_json_role_metrics
+            evaluation/test_export_live77.py::test_golden_pipeline_reproduces_in_python
+            evaluation/test_export_live77.py::test_golden_rows_are_validation_only_and_cover_the_edge_cases
+            evaluation/test_export_live77.py::test_shipped_bundle_is_the_reproducible_export
+            evaluation/test_live77_features.py::test_contract_evidence_is_reproducible_and_validation_only
+            evaluation/test_live77_features.py::test_contract_is_regenerated_by_its_kept_builder
+            evaluation/test_live77_features.py::test_contract_names_equal_model_schema
+            evaluation/test_live77_features.py::test_contract_records_owner_decisions_and_honest_provenance
+            evaluation/test_live77_features.py::test_contract_statuses_name_who_decided
+            evaluation/test_live77_features.py::test_contract_window_is_the_owner_10_second_window
+            evaluation/test_live77_features.py::test_derived_features_follow_dataset_conventions
+            evaluation/test_live77_features.py::test_every_v3_feature_has_one_group
+            evaluation/test_live77_features.py::test_excluded_groups_are_refused_and_order_is_kept
+            evaluation/test_live77_features.py::test_live_output_rules_records_file_and_value_hashes
+            evaluation/test_live77_features.py::test_scenario_weights_keep_class_totals
+            evaluation/test_live77_reference.py::test_layer_a_reproduces_validation_rows_exactly
+            evaluation/test_live77_reference.py::test_reference_names_follow_the_contract
+            # Read the shipped live77 bundle, artifacts/application/live_models_v1/live77_xgboost (local export).
+            evaluation/test_verify_native_live77.py::test_bundle_bytes_differing_from_the_rust_pin_are_refused
+            evaluation/test_verify_native_live77.py::test_changed_checkpoint_bytes_are_refused
+            "evaluation/test_verify_native_live77.py::test_each_guard_refuses_its_mutation["
+            evaluation/test_verify_native_live77.py::test_live77_only_run_needs_no_release_executable
+            evaluation/test_verify_native_live77.py::test_live77_phase_runs_offline_without_starting_the_runtime
+            evaluation/test_verify_native_live77.py::test_shipped_label_and_note_are_the_owner_decisions_verbatim
+            evaluation/test_verify_native_live77.py::test_shipped_live77_bundle_passes_every_pinned_guard_without_capture
+            evaluation/test_verify_native_live77.py::test_the_shipped_provenance_note_survives_the_live_caveat_filter
+            # Stage or check the sealed package: llama.cpp folders under artifacts/rust_migration, the live77 bundle,
+            # framework/models/xgboost_partial and the dev runtime_assets.json (all local-only).
+            evaluation/test_stage_native_app.py::test_llama_folders_stage_and_seal_exactly_the_closure
+            evaluation/test_stage_native_app.py::test_seal_pins_the_live77_bundle_as_startup_assets
+            evaluation/test_stage_native_app.py::test_sealed_manifests_hold_exactly_the_pinned_live77_files
+            evaluation/test_stage_native_app.py::test_stage_selection_detector_reads_the_bundle_folder
+            # Read the explainer red-team suite, artifacts/locked_explainer_20261031/sdd/redteam (local-only).
+            evaluation/test_redteam_chat.py::test_plan_only_starts_nothing_and_takes_no_lock
+            evaluation/test_redteam_chat.py::test_real_suite_loads
+            # Reads the CSV research study record, artifacts/training/csv_research_v3/study.json (local-only).
+            evaluation/test_reverse_csv_study.py::test_queued_state_does_not_touch_test_arrays
+          )
+          args=()
+          for f in "${ignore[@]}"; do args+=(--ignore "$f"); done
+          for t in "${deselect[@]}"; do args+=(--deselect "$t"); done
+          python -m pytest evaluation -p no:cacheprovider -rfEs "${args[@]}"

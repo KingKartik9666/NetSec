@@ -72,7 +72,7 @@ def transform_csv(content: bytes, bundle: dict) -> np.ndarray:
     missing = [name for name in numeric if name not in frame]
     if missing:
         raise ValueError("Missing numeric columns: " + ", ".join(missing[:8]))
-    numeric_values = frame[numeric].apply(pd.to_numeric, errors="raise").to_numpy(dtype=np.float32)
+    numeric_values = frame[numeric].apply(pd.to_numeric, errors="raise").to_numpy(dtype=np.float32, copy=True)
     numeric_values[~np.isfinite(numeric_values)] = np.nan  # same research preprocessing
     numeric_values[numeric_values == 0] = 0
     if all(name in frame for name in names):

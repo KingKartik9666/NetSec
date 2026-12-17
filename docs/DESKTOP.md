@@ -1,6 +1,6 @@
 # NetSec desktop application
 
-> Current desktop architecture (24 October 2026): Electron, React/TypeScript and native Rust inference across ten visible models. [NATIVE_APP.md](NATIVE_APP.md) supersedes historical Python-service, Tauri and four-model delivery directions below. Research workflows remain separate.
+> Current desktop (NetSec 0.7, December 2026): `NetSec.exe`, one native Rust (egui) Windows app that runs native inference across ten visible models in-process. The Electron shell and the React/TypeScript UI were removed in 0.7. [NATIVE_APP.md](NATIVE_APP.md) supersedes the historical Electron, Python-service, Tauri and four-model delivery directions below; this page records the Python-era Electron desktop (NetSec 0.3), and its rebuild, Linux and `npm` steps no longer apply. Research workflows remain separate.
 
 The Windows packaging configuration installs NetSec, its embedded Python interpreter,
 CPU inference libraries, the original and promoted XGBoost checkpoints, training-only XAI
